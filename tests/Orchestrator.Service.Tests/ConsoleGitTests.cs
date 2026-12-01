@@ -217,9 +217,8 @@ exit 0
     public async Task ConcurrentFetches_TakeTurns_NoneFail()
     {
         var git = new GitRepo(Mine);
-        var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => git.FetchAsync("origin", default)));
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => git.FetchAsync("origin", default)));   // throws if any of the 8 failed
 
-        Assert.Equal(8, results.Length);   // all 8 completed without throwing
         Assert.True(git.IsValid());
     }
 
