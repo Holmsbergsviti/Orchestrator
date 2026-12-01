@@ -185,9 +185,14 @@ exit 0
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        _ = Task.Run(async () =>
+        // Held here, not disposed, for the test's whole lifetime: accepted and then ignored, so the
+        // socket stays open with no response ever written. A field reference (rather than a "using"
+        // whose Dispose only runs once the accept loop unwinds) rules out an accepted connection being
+        // torn down early by anything short of the listener itself stopping.
+        var accepted = new List<TcpClient>();
+        var acceptLoop = Task.Run(async () =>
         {
-            try { using var client = await listener.AcceptTcpClientAsync(); await Task.Delay(Timeout.Infinite); }
+            try { while (true) accepted.Add(await listener.AcceptTcpClientAsync()); }
             catch { /* listener stopped at test end */ }
         });
 
@@ -206,7 +211,12 @@ exit 0
             // The killed process must not be left holding any lock: a normal fetch right after has to work.
             await git.FetchAsync("origin", default);
         }
-        finally { listener.Stop(); }
+        finally
+        {
+            listener.Stop();
+            await acceptLoop;   // let the accept loop observe the stop and exit before we move on
+            foreach (var c in accepted) c.Dispose();
+        }
     }
 
     /// <summary>Several fetches fired at once on one clone used to corrupt each other's refs
