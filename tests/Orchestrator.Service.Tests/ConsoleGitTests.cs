@@ -10,6 +10,8 @@
 // =====================================================================================
 
 using System.Diagnostics;                          // running git
+using System.Net;                                  // IPEndPoint for the hang-simulation listener
+using System.Net.Sockets;                          // TcpListener for the hang-simulation listener
 using System.Text.Json.Nodes;                      // reading commands.json back
 using Microsoft.Extensions.Logging.Abstractions;   // NullLogger
 using Orchestrator.Console;                        // ControlRepo / GitRepo
@@ -172,5 +174,68 @@ exit 0
         Assert.False(result.Ok);
         Assert.Contains("git pull --rebase origin main", result.Message);
         Assert.Contains("local only", Git(Mine, "log", "--format=%s", "-1"));   // the user's own commit is untouched
+    }
+
+    /// <summary>Reproduces the actual failure this was built for: GitHub accepts the TCP connection
+    /// and then never answers. A listener that accepts and goes silent stands in for that — without
+    /// the bounded timeout in GitRepo.FetchAsync, this would hang forever instead of failing fast.</summary>
+    [Fact]
+    public async Task FetchTimesOut_WhenRemoteAcceptsButNeverAnswers()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            try { using var client = await listener.AcceptTcpClientAsync(); await Task.Delay(Timeout.Infinite); }
+            catch { /* listener stopped at test end */ }
+        });
+
+        try
+        {
+            Git(Mine, "remote", "add", "hang", $"git://127.0.0.1:{port}/x.git");
+            var git = new GitRepo(Mine, TimeSpan.FromSeconds(1));
+            var sw = Stopwatch.StartNew();
+
+            var ex = await Assert.ThrowsAsync<GitException>(() => git.FetchAsync("hang", default));
+
+            sw.Stop();
+            Assert.Contains("timed out", ex.Message);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"took {sw.Elapsed}: the timeout, not the hang, should have ended this");
+
+            // The killed process must not be left holding any lock: a normal fetch right after has to work.
+            await git.FetchAsync("origin", default);
+        }
+        finally { listener.Stop(); }
+    }
+
+    /// <summary>Several fetches fired at once on one clone used to corrupt each other's refs
+    /// ("cannot lock ref 'HEAD'") — this is exactly what the console's own simultaneous page-load
+    /// calls (state, activity, update-status) do on every load. FetchAsync's gate must make them
+    /// take turns instead.</summary>
+    [Fact]
+    public async Task ConcurrentFetches_TakeTurns_NoneFail()
+    {
+        var git = new GitRepo(Mine);
+        var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => git.FetchAsync("origin", default)));
+
+        Assert.Equal(8, results.Length);   // all 8 completed without throwing
+        Assert.True(git.IsValid());
+    }
+
+    /// <summary>When the remote can't be reached at all, the page must still load with whatever
+    /// this clone already has, plus a warning saying why — not a blank/broken page.</summary>
+    [Fact]
+    public async Task LoadState_FallsBackToLastKnownData_WhenGitHubUnreachable()
+    {
+        // origin/main is already fetched from the constructor's setup; now make the remote itself
+        // unreachable, the way a lost network connection or a revoked remote would.
+        Git(Mine, "remote", "set-url", "origin", Path.Combine(_root, "does-not-exist.git"));
+
+        var resp = await Console().LoadStateAsync(default);
+
+        Assert.Contains(resp.Warnings, w => w.Contains("Couldn't reach GitHub"));
+        Assert.NotNull(resp);   // the call didn't throw, and...
+        Assert.True(new GitRepo(Mine).IsClean());   // ...the clone is untouched by the failed attempt
     }
 }

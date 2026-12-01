@@ -368,11 +368,18 @@ public sealed class ControlRepo
         finally { _writeGate.Release(); }
     }
 
-    /// <summary>Fetch, then build the combined fleet + programs view for the UI.</summary>
+    /// <summary>Fetch, then build the combined fleet + programs view for the UI. If GitHub doesn't
+    /// answer in time (see <see cref="GitRepo.FetchAsync"/>), falls back to whatever this clone
+    /// already has rather than failing the whole page — a stale machine list beats an empty one,
+    /// and the Warnings banner says why.</summary>
     public async Task<StateResponse> LoadStateAsync(CancellationToken ct)
     {
         var resp = new StateResponse();
-        await _git.FetchAsync(_opt.Remote, ct);
+        try { await _git.FetchAsync(_opt.Remote, ct); }
+        catch (GitException ex)
+        {
+            resp.Warnings.Add($"Couldn't reach GitHub ({ex.Message}) — showing this computer's last-known data, which may be stale.");
+        }
 
         // --- programs (from manifest.json on the main branch) ---
         var manifestText = _git.ReadFileFromRef(MainRef, ManifestPath);

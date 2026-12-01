@@ -4,6 +4,9 @@
 //   The console uses this to fetch the latest from GitHub, read files straight out of a
 //   branch (without switching the working tree), and commit + push your edits. It shells
 //   out to the git you already have installed, so it uses your existing GitHub login.
+//   FetchAsync is bounded and serialized (see its own comment): unlike the other commands
+//   here, it talks to the network, and GitHub occasionally accepts the connection but never
+//   answers — without a limit, that hangs the calling page load forever with no explanation.
 // =====================================================================================
 
 using System.Diagnostics;   // to launch the git process
@@ -21,9 +24,12 @@ public sealed class GitException(string message) : Exception(message);
 public sealed class PushRejectedException(string message) : Exception(message);
 
 /// <summary>Runs git commands against a single local repository directory.</summary>
-public sealed class GitRepo(string repoPath)
+/// <param name="fetchTimeout">How long <see cref="FetchAsync"/> waits for GitHub before giving up.
+/// Defaults to 15s; overridable so tests can simulate a hang without actually waiting 15s.</param>
+public sealed class GitRepo(string repoPath, TimeSpan? fetchTimeout = null)
 {
     public string RepoPath { get; } = repoPath;
+    private readonly TimeSpan _fetchTimeout = fetchTimeout ?? TimeSpan.FromSeconds(15);
 
     /// <summary>True if the path looks like a git working tree.</summary>
     public bool IsValid()
@@ -45,9 +51,32 @@ public sealed class GitRepo(string repoPath)
                 .Select(f => (f[0], f[1], f[2])).ToList();
     }
 
-    /// <summary>Download the latest refs from the remote (no working-tree changes).</summary>
-    public Task FetchAsync(string remote, CancellationToken ct)
-        => RunAsync(ct, "fetch", remote, "--prune", "--quiet");
+    private readonly SemaphoreSlim _fetchGate = new(1, 1);
+
+    /// <summary>Download the latest refs from the remote (no working-tree changes). Bounded to
+    /// <see cref="_fetchTimeout"/> — GitHub occasionally accepts the connection and then never answers,
+    /// and without a limit that hangs whatever called this (a page load) indefinitely with no visible
+    /// cause. Also serialized: two fetches running at once against the same clone can corrupt each
+    /// other's refs ("cannot lock ref 'HEAD'"), which the page's own simultaneous API calls (state,
+    /// activity, update-status) can otherwise trigger on every load.</summary>
+    public async Task FetchAsync(string remote, CancellationToken ct)
+    {
+        await _fetchGate.WaitAsync(ct);
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(_fetchTimeout);
+            try
+            {
+                await RunAsync(timeoutCts.Token, "fetch", remote, "--prune", "--quiet");
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new GitException($"git fetch {remote} timed out after {(int)_fetchTimeout.TotalSeconds}s (GitHub not responding)");
+            }
+        }
+        finally { _fetchGate.Release(); }
+    }
 
     /// <summary>Read a file's content from a specific ref (e.g. "origin/main:manifest.json"). Null if it doesn't exist.</summary>
     public string? ReadFileFromRef(string refSpec, string path)
@@ -277,12 +306,27 @@ public sealed class GitRepo(string repoPath)
             CreateNoWindow = true
         };
         foreach (var a in args) psi.ArgumentList.Add(a);   // ArgumentList avoids manual quoting/escaping
+        psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";   // never block on a credential prompt nobody can see or answer
 
         using var proc = new Process { StartInfo = psi };
         proc.Start();
-        var outTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var errTask = proc.StandardError.ReadToEndAsync(ct);
-        await proc.WaitForExitAsync(ct);
+        // Read with no token of our own: if ct fires we kill the process below, which closes these
+        // pipes and lets them finish on their own rather than throwing out from under WaitForExitAsync.
+        var outTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var errTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        try
+        {
+            await proc.WaitForExitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // ct fired (FetchAsync's own timeout, or the caller's) while git was still running — e.g.
+            // GitHub accepted the connection but never answered. Kill it outright: left running, it
+            // keeps holding the working tree's refs/locks, and the next call queues up behind a process
+            // that will never finish on its own.
+            try { proc.Kill(entireProcessTree: true); } catch { /* already exited */ }
+            throw;
+        }
         return (proc.ExitCode, await outTask, await errTask);
     }
 }
