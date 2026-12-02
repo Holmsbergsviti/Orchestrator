@@ -286,4 +286,85 @@ exit 0
         Assert.True(new GitRepo(Mine).IsClean());
         Assert.DoesNotContain("m1", OnGitHub("commands.json"));
     }
+
+    /// <summary>Publishing a second remote-session request while the relay-hint branch already
+    /// carries one used to throw "The node already has a parent": RewriteRelayHintAsync parsed the
+    /// hint, kept its "sessions" object (still a child of the parsed root), then tried to put that
+    /// same object into a brand-new JsonObject — System.Text.Json refuses to reparent a node that's
+    /// still attached elsewhere. The request never got there from ActivityAsync/LoadStateAsync in any
+    /// existing test because those don't sign or advertise a relay address; this one gives the repo a
+    /// real signing key and a fake advert so PublishRelayHintAsync actually reaches that code, the
+    /// way it does for a console with signing + a tunnel configured (i.e. this operator's).</summary>
+    [Fact]
+    public async Task SecondRemoteSessionWhileHintAlreadyPublished_DoesNotThrow()
+    {
+        var signingKeyPath = Path.Combine(_root, "relay-test-signing-key.pem");
+        new ControlSigning(signingKeyPath).LoadOrCreate();
+
+        PushHeartbeat("m1", "relaykey-m1");
+        PushHeartbeat("m2", "relaykey-m2");
+
+        var opt = new ConsoleOptions
+        {
+            ControlRepoPath = Mine, Remote = "origin", MainBranch = "main", FleetStateBranch = "fleet-state",
+            SigningKeyPath = signingKeyPath
+        };
+        var repo = new ControlRepo(opt,
+            new RelayHub(NullLogger<RelayHub>.Instance),
+            new RelayKeyStore(Path.Combine(_root, "relay-test-pins.json"), NullLogger<RelayKeyStore>.Instance),
+            new ControlSigning(signingKeyPath),
+            new DataEncryptionKeys(Path.Combine(_root, "relay-test-no-data-key.pem")),
+            NullLogger<ControlRepo>.Instance,
+            advert: new RelayAdvert("wss://test.invalid/relay", "deadbeef"));
+
+        // Give commands.json a valid signature first: PrepareCleanMainAsync refuses an unsigned
+        // control file once a signing key is present, and the fixture's commands.json predates one.
+        var signed = await repo.SignNowAsync(default);
+        Assert.True(signed.Ok, signed.Message);
+
+        var r1 = await repo.StartRemoteSessionAsync("m1", default);
+        Assert.True(r1.Ok, r1.Message);   // publishes the relay hint with m1's entry
+
+        var r2 = await repo.StartRemoteSessionAsync("m2", default);   // used to throw here
+        Assert.True(r2.Ok, r2.Message);
+    }
+
+    /// <summary>Pushes a one-file heartbeat to the fleet-state branch on the bare "GitHub", reusing
+    /// a single scratch clone across calls so a second heartbeat lands alongside the first instead
+    /// of replacing it.</summary>
+    private string? _heartbeatScratch;
+    private void PushHeartbeat(string machineId, string relayKey)
+    {
+        if (_heartbeatScratch is null)
+        {
+            _heartbeatScratch = Path.Combine(_root, "hb-scratch");
+            Git(_root, "clone", "-q", Remote, _heartbeatScratch);
+            Configure(_heartbeatScratch);
+            if (Git(_heartbeatScratch, "ls-remote", "--heads", Remote, "fleet-state").Length == 0)
+            {
+                Git(_heartbeatScratch, "checkout", "-q", "--orphan", "fleet-state");
+                Git(_heartbeatScratch, "rm", "-rf", "-q", ".");   // --orphan keeps main's files checked out; start this branch empty
+            }
+            else
+            {
+                // "origin" (the clone's configured remote), not the raw path: fetching a bare path
+                // instead of a remote name only updates FETCH_HEAD, never origin/fleet-state.
+                Git(_heartbeatScratch, "fetch", "-q", "origin", "fleet-state");
+                Git(_heartbeatScratch, "checkout", "-q", "-B", "fleet-state", "FETCH_HEAD");
+            }
+        }
+        else
+        {
+            Git(_heartbeatScratch, "fetch", "-q", "origin", "fleet-state");
+            Git(_heartbeatScratch, "checkout", "-q", "fleet-state");
+            Git(_heartbeatScratch, "merge", "-q", "--ff-only", "FETCH_HEAD");
+        }
+
+        Directory.CreateDirectory(Path.Combine(_heartbeatScratch, "state"));
+        File.WriteAllText(Path.Combine(_heartbeatScratch, "state", machineId + ".json"),
+            $$"""{"machineId":"{{machineId}}","hostname":"{{machineId}}-host","relayPublicKey":"{{relayKey}}"}""");
+        Git(_heartbeatScratch, "add", "-A");
+        Git(_heartbeatScratch, "commit", "-qm", "test heartbeat " + machineId);
+        Git(_heartbeatScratch, "push", "-q", "origin", "fleet-state");
+    }
 }
