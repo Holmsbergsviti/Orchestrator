@@ -247,4 +247,43 @@ exit 0
         Assert.NotNull(resp);   // the call didn't throw, and...
         Assert.True(new GitRepo(Mine).IsClean());   // ...the clone is untouched by the failed attempt
     }
+
+    /// <summary>What actually happened on the operator's Mac: a remote-session request wrote its
+    /// entry into commands.json, then something past that point failed — here, the request itself
+    /// getting cancelled (closing the tab, navigating away) mid-commit, same as a tunnel hiccup or
+    /// a rejected push. ControlRepo used to only undo that write for a plain GitException; anything
+    /// else left commands.json dirty, and every later save then failed as "uncommitted changes"
+    /// until someone noticed and cleaned the clone by hand. A pre-commit hook here stands in for
+    /// "still running when cancelled": it blocks the real git commit until the test says so, so the
+    /// cancellation is guaranteed to land while that process is still up, no timing race involved.</summary>
+    [Fact]
+    public async Task CancelledMidCommit_StillLeavesTheCloneClean()
+    {
+        var started = Path.Combine(_root, "commit-started");
+        var proceed = Path.Combine(_root, "commit-proceed");
+        var hook = Path.Combine(Mine, ".git", "hooks", "pre-commit");
+        File.WriteAllText(hook, $@"#!/bin/sh
+touch '{started}'
+i=0
+while [ ! -f '{proceed}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+exit 0
+");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(hook, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var console = Console();
+        using var cts = new CancellationTokenSource();
+        var task = console.SendCommandAsync("m1", "restart", cts.Token);
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!File.Exists(started) && DateTime.UtcNow < deadline) await Task.Delay(20);
+        Assert.True(File.Exists(started), "the commit never reached the hook — test setup is broken, not the fix");
+
+        cts.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => task);
+
+        File.WriteAllText(proceed, "");   // let the (now pointless) hook process exit if it's somehow still alive
+        Assert.True(new GitRepo(Mine).IsClean());
+        Assert.DoesNotContain("m1", OnGitHub("commands.json"));
+    }
 }
