@@ -280,7 +280,7 @@ exit 0
         Assert.True(File.Exists(started), "the commit never reached the hook — test setup is broken, not the fix");
 
         cts.Cancel();
-        await Assert.ThrowsAsync<OperationCanceledException>(() => task);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);   // Process.WaitForExitAsync throws the TaskCanceledException subclass
 
         File.WriteAllText(proceed, "");   // let the (now pointless) hook process exit if it's somehow still alive
         Assert.True(new GitRepo(Mine).IsClean());
