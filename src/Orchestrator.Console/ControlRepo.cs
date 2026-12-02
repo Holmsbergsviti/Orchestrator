@@ -368,11 +368,18 @@ public sealed class ControlRepo
         finally { _writeGate.Release(); }
     }
 
-    /// <summary>Fetch, then build the combined fleet + programs view for the UI.</summary>
+    /// <summary>Fetch, then build the combined fleet + programs view for the UI. If GitHub doesn't
+    /// answer in time (see <see cref="GitRepo.FetchAsync"/>), falls back to whatever this clone
+    /// already has rather than failing the whole page — a stale machine list beats an empty one,
+    /// and the Warnings banner says why.</summary>
     public async Task<StateResponse> LoadStateAsync(CancellationToken ct)
     {
         var resp = new StateResponse();
-        await _git.FetchAsync(_opt.Remote, ct);
+        try { await _git.FetchAsync(_opt.Remote, ct); }
+        catch (GitException ex)
+        {
+            resp.Warnings.Add($"Couldn't reach GitHub ({ex.Message}) — showing this computer's last-known data, which may be stale.");
+        }
 
         // --- programs (from manifest.json on the main branch) ---
         var manifestText = _git.ReadFileFromRef(MainRef, ManifestPath);
@@ -905,8 +912,18 @@ public sealed class ControlRepo
         }
         catch (GitException ex)
         {
-            await _git.RollbackAsync(await _git.HeadAsync(ct), new[] { cmdPath });
+            await _git.RollbackAsync(await _git.HeadAsync(CancellationToken.None), new[] { cmdPath });
             return new RemoteSessionResult { Ok = false, Message = $"Couldn't publish the session address: {ex.Message}" };
+        }
+        catch (Exception)
+        {
+            // Anything else — a tunnel failure, the request getting cancelled (closed tab, page
+            // navigation) — must still undo the commands.json write above, or it sits there dirty
+            // and blocks every later save as "uncommitted changes" until someone notices and
+            // cleans the clone by hand. Only GitException gets its own friendly message; everything
+            // else just gets cleaned up and rethrown as-is.
+            await _git.RollbackAsync(await _git.HeadAsync(CancellationToken.None), new[] { cmdPath });
+            throw;
         }
 
         try
@@ -1145,15 +1162,22 @@ public sealed class ControlRepo
     private async Task<string> CommitSignedAsync(string message, IEnumerable<string> paths, CancellationToken ct)
     {
         var all = paths.ToList();
-        var start = await _git.HeadAsync(ct);
+        // CancellationToken.None: capturing where we'd roll back to must itself not be cancellable,
+        // or a request that's already cancelled by the time we get here throws before "start" is
+        // even set, and the catch below has nothing to roll back to.
+        var start = await _git.HeadAsync(CancellationToken.None);
         try
         {
             return await SignAndCommitAsync(message, all, ct);
         }
-        catch (Exception) when (!ct.IsCancellationRequested)
+        catch (Exception)
         {
             // CommitAndPushAsync undoes its own failures; this covers the signing step before it,
-            // which may already have written .sig files into the tree.
+            // which may already have written .sig files into the tree. Always clean up here,
+            // cancellation included (a closed browser tab or page navigation cancels the request
+            // routinely, not as an edge case) — skipping it is exactly what used to leave the
+            // caller's already-written command file dirty for every later save, until someone
+            // noticed "uncommitted changes" and cleaned the clone by hand.
             await _git.RollbackAsync(start, all.Concat(SignedFiles.Select(f => f + ".sig")));
             throw;
         }

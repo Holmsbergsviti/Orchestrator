@@ -10,6 +10,8 @@
 // =====================================================================================
 
 using System.Diagnostics;                          // running git
+using System.Net;                                  // IPEndPoint for the hang-simulation listener
+using System.Net.Sockets;                          // TcpListener for the hang-simulation listener
 using System.Text.Json.Nodes;                      // reading commands.json back
 using Microsoft.Extensions.Logging.Abstractions;   // NullLogger
 using Orchestrator.Console;                        // ControlRepo / GitRepo
@@ -172,5 +174,116 @@ exit 0
         Assert.False(result.Ok);
         Assert.Contains("git pull --rebase origin main", result.Message);
         Assert.Contains("local only", Git(Mine, "log", "--format=%s", "-1"));   // the user's own commit is untouched
+    }
+
+    /// <summary>Reproduces the actual failure this was built for: GitHub accepts the TCP connection
+    /// and then never answers. A listener that accepts and goes silent stands in for that — without
+    /// the bounded timeout in GitRepo.FetchAsync, this would hang forever instead of failing fast.</summary>
+    [Fact]
+    public async Task FetchTimesOut_WhenRemoteAcceptsButNeverAnswers()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        // Held here, not disposed, for the test's whole lifetime: accepted and then ignored, so the
+        // socket stays open with no response ever written. A field reference (rather than a "using"
+        // whose Dispose only runs once the accept loop unwinds) rules out an accepted connection being
+        // torn down early by anything short of the listener itself stopping.
+        var accepted = new List<TcpClient>();
+        var acceptLoop = Task.Run(async () =>
+        {
+            try { while (true) accepted.Add(await listener.AcceptTcpClientAsync()); }
+            catch { /* listener stopped at test end */ }
+        });
+
+        try
+        {
+            Git(Mine, "remote", "add", "hang", $"git://127.0.0.1:{port}/x.git");
+            var git = new GitRepo(Mine, TimeSpan.FromSeconds(1));
+            var sw = Stopwatch.StartNew();
+
+            var ex = await Assert.ThrowsAsync<GitException>(() => git.FetchAsync("hang", default));
+
+            sw.Stop();
+            Assert.Contains("timed out", ex.Message);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"took {sw.Elapsed}: the timeout, not the hang, should have ended this");
+
+            // The killed process must not be left holding any lock: a normal fetch right after has to work.
+            await git.FetchAsync("origin", default);
+        }
+        finally
+        {
+            listener.Stop();
+            await acceptLoop;   // let the accept loop observe the stop and exit before we move on
+            foreach (var c in accepted) c.Dispose();
+        }
+    }
+
+    /// <summary>Several fetches fired at once on one clone used to corrupt each other's refs
+    /// ("cannot lock ref 'HEAD'") — this is exactly what the console's own simultaneous page-load
+    /// calls (state, activity, update-status) do on every load. FetchAsync's gate must make them
+    /// take turns instead.</summary>
+    [Fact]
+    public async Task ConcurrentFetches_TakeTurns_NoneFail()
+    {
+        var git = new GitRepo(Mine);
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => git.FetchAsync("origin", default)));   // throws if any of the 8 failed
+
+        Assert.True(git.IsValid());
+    }
+
+    /// <summary>When the remote can't be reached at all, the page must still load with whatever
+    /// this clone already has, plus a warning saying why — not a blank/broken page.</summary>
+    [Fact]
+    public async Task LoadState_FallsBackToLastKnownData_WhenGitHubUnreachable()
+    {
+        // origin/main is already fetched from the constructor's setup; now make the remote itself
+        // unreachable, the way a lost network connection or a revoked remote would.
+        Git(Mine, "remote", "set-url", "origin", Path.Combine(_root, "does-not-exist.git"));
+
+        var resp = await Console().LoadStateAsync(default);
+
+        Assert.Contains(resp.Warnings, w => w.Contains("Couldn't reach GitHub"));
+        Assert.NotNull(resp);   // the call didn't throw, and...
+        Assert.True(new GitRepo(Mine).IsClean());   // ...the clone is untouched by the failed attempt
+    }
+
+    /// <summary>What actually happened on the operator's Mac: a remote-session request wrote its
+    /// entry into commands.json, then something past that point failed — here, the request itself
+    /// getting cancelled (closing the tab, navigating away) mid-commit, same as a tunnel hiccup or
+    /// a rejected push. ControlRepo used to only undo that write for a plain GitException; anything
+    /// else left commands.json dirty, and every later save then failed as "uncommitted changes"
+    /// until someone noticed and cleaned the clone by hand. A pre-commit hook here stands in for
+    /// "still running when cancelled": it blocks the real git commit until the test says so, so the
+    /// cancellation is guaranteed to land while that process is still up, no timing race involved.</summary>
+    [Fact]
+    public async Task CancelledMidCommit_StillLeavesTheCloneClean()
+    {
+        var started = Path.Combine(_root, "commit-started");
+        var proceed = Path.Combine(_root, "commit-proceed");
+        var hook = Path.Combine(Mine, ".git", "hooks", "pre-commit");
+        File.WriteAllText(hook, $@"#!/bin/sh
+touch '{started}'
+i=0
+while [ ! -f '{proceed}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+exit 0
+");
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(hook, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var console = Console();
+        using var cts = new CancellationTokenSource();
+        var task = console.SendCommandAsync("m1", "restart", cts.Token);
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!File.Exists(started) && DateTime.UtcNow < deadline) await Task.Delay(20);
+        Assert.True(File.Exists(started), "the commit never reached the hook — test setup is broken, not the fix");
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);   // Process.WaitForExitAsync throws the TaskCanceledException subclass
+
+        File.WriteAllText(proceed, "");   // let the (now pointless) hook process exit if it's somehow still alive
+        Assert.True(new GitRepo(Mine).IsClean());
+        Assert.DoesNotContain("m1", OnGitHub("commands.json"));
     }
 }
