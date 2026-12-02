@@ -347,15 +347,17 @@ exit 0
             }
             else
             {
-                Git(_heartbeatScratch, "fetch", "-q", Remote, "fleet-state");
+                // "origin" (the clone's configured remote), not the raw path: fetching a bare path
+                // instead of a remote name only updates FETCH_HEAD, never origin/fleet-state.
+                Git(_heartbeatScratch, "fetch", "-q", "origin", "fleet-state");
                 Git(_heartbeatScratch, "checkout", "-q", "-B", "fleet-state", "FETCH_HEAD");
             }
         }
         else
         {
-            Git(_heartbeatScratch, "fetch", "-q", Remote, "fleet-state");
+            Git(_heartbeatScratch, "fetch", "-q", "origin", "fleet-state");
             Git(_heartbeatScratch, "checkout", "-q", "fleet-state");
-            Git(_heartbeatScratch, "merge", "-q", "--ff-only", "origin/fleet-state");
+            Git(_heartbeatScratch, "merge", "-q", "--ff-only", "FETCH_HEAD");
         }
 
         Directory.CreateDirectory(Path.Combine(_heartbeatScratch, "state"));
@@ -363,6 +365,6 @@ exit 0
             $$"""{"machineId":"{{machineId}}","hostname":"{{machineId}}-host","relayPublicKey":"{{relayKey}}"}""");
         Git(_heartbeatScratch, "add", "-A");
         Git(_heartbeatScratch, "commit", "-qm", "test heartbeat " + machineId);
-        Git(_heartbeatScratch, "push", "-q", Remote, "fleet-state");
+        Git(_heartbeatScratch, "push", "-q", "origin", "fleet-state");
     }
 }
