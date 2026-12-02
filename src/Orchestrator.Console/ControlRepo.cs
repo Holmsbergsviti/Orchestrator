@@ -1008,7 +1008,10 @@ public sealed class ControlRepo
         try
         {
             if (current is not null && JsonNode.Parse(current, NodeOpts) is JsonObject root && root["sessions"] is JsonObject s)
+            {
+                root.Remove("sessions");   // detach: a node still parented to `root` can't be reparented below into a new JsonObject
                 sessions = s;
+            }
         }
         catch (JsonException) { /* an unreadable hint is replaced, not repaired */ }
 
