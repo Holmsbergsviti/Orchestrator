@@ -41,6 +41,7 @@ public sealed class SelfUpdateService : ISelfUpdateService
     private readonly IGitHubClient _github;
     private readonly IChecksumService _checksums;
     private readonly IScheduledTaskService _scheduledTasks;
+    private readonly IConfigService _configService;   // for this machine's id/hostname (canary-ring membership)
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<SelfUpdateService> _log;
     private readonly OrchestratorConfig _config;
@@ -59,6 +60,7 @@ public sealed class SelfUpdateService : ISelfUpdateService
         _github = github;
         _checksums = checksums;
         _scheduledTasks = scheduledTasks;
+        _configService = configService;
         _httpFactory = httpFactory;
         _config = configService.Config;
         _log = log;
@@ -72,7 +74,11 @@ public sealed class SelfUpdateService : ISelfUpdateService
         var release = await _github.GetAgentReleaseAsync(ct);
         if (release is null) return;                // no agent.json -> self-update not in use
 
-        if (!release.IsUsable())
+        // Which build THIS machine should run depends on whether it's on the canary ring, so we
+        // need its id/hostname before deciding anything.
+        var machine = _configService.LoadOrCreateMachineConfig();
+
+        if (!release.IsUsableFor(machine.MachineId, machine.Hostname))
         {
             // Covers the deliberate brake (enabled:false) as well as a malformed entry. Both mean
             // "don't update", and neither is worth a warning every sync.
@@ -88,9 +94,11 @@ public sealed class SelfUpdateService : ISelfUpdateService
         }
 
         var currentSha = await _checksums.ComputeSha256Async(currentPath, ct);
-        if (!release.ShouldUpdate(currentSha)) return;   // already on the published build
+        if (!release.ShouldUpdate(currentSha, machine.MachineId, machine.Hostname)) return;   // already on this machine's build
 
-        var wanted = release.NormalizedSha256();
+        var wanted = release.ResolveSha256For(machine.MachineId, machine.Hostname);
+        var onCanary = release.IsCanaryMachine(machine.MachineId, machine.Hostname);
+        if (onCanary) _log.LogInformation("self-update: this machine is on the canary ring");
 
         // A build that was installed, failed its health check and got rolled back is recorded on
         // disk. Skip it permanently: after a rollback this machine is once again NOT on the
