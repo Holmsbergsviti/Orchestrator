@@ -90,6 +90,19 @@ public sealed class SyncService : ISyncService   // the actual implementation
                 _log.LogWarning("Manifest unavailable — skipping cycle, will retry next interval");
                 // Fall through to reporting/Finish so the heartbeat still shows this machine is alive.
             }
+            else if (ManifestValidator.Validate(remote) is { Count: > 0 } manifestErrors)
+            {
+                // A structurally broken manifest (duplicate ids, an active program with no
+                // installPath/fileName/source, ...) is refused WHOLE: we keep the last good
+                // state rather than apply a half-formed edit on every machine. The console and
+                // the control repo's CI run the same checks, so this is the backstop for a
+                // hand-edit that bypassed both. Fall through to the heartbeat so we still report in.
+                record.ManifestVersion = remote.Version;                               // note which version we refused
+                record.Success = false;                                                // this cycle didn't apply anything
+                var joined = string.Join("; ", manifestErrors);                        // all reasons on one line
+                record.Errors.Add($"Manifest v{remote.Version} rejected (not applied): {joined}");
+                _log.LogWarning("Manifest v{Version} rejected, keeping current state: {Errors}", remote.Version, joined);
+            }
             else
             {
                 record.ManifestVersion = remote.Version;   // remember which manifest version we're applying

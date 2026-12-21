@@ -40,6 +40,17 @@ Signed control files are on, and the file isn't signed by your key. The reason s
 - *"has no checksum ... signed mode requires one"* — re-add the program from the console, or
   add `"checksum"` (see ADDING-PROGRAMS.md) and Sign.
 
+## `Manifest v… rejected (not applied): …`
+The agent downloaded the manifest fine but refused to apply it because it's structurally
+broken, and kept the last good state instead (so the fleet doesn't act on a bad edit). The
+reason says what's wrong — a **duplicate program id**, an **active program with no
+`installPath`/`fileName`**, or an **active program with neither `url` nor `path`**. Fix the
+offending entry in the control repo and the next sync applies it. The console generates unique
+ids and fills in `installPath`/`fileName` for you, so this almost always comes from a **hand-edit
+made straight on GitHub** — the control repo's **Validate control files** workflow flags exactly
+these on push, so watch for that red check. Either way the agent refuses the manifest whole, not
+half-applied, so one bad edit can't take the fleet down.
+
 ## A machine's screenshot/log is missing, or the Machines tab shows a warning about "Fleet data isn't encrypted"
 If the console warns that it has no data key, run `dotnet run --project src/Orchestrator.Console
 -- data-key` once (see SETUP.md, "Encrypt fleet data") — without it, newly-built agents still
