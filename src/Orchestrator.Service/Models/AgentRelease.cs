@@ -41,12 +41,65 @@ public sealed class AgentRelease
     [JsonPropertyName("enabled")]
     public bool Enabled { get; set; } = true;
 
-    /// <summary>Whether this release is usable at all: an entry with no hash or no URL can't be
-    /// verified, and an unverifiable binary is one we refuse to run.</summary>
+    /// <summary>Staged rollout (canary ring). The hash of a build that only the machines named in
+    /// <see cref="CanaryMachines"/> run first; everyone else stays on <see cref="Sha256"/> (the
+    /// stable build) until the operator promotes the canary (CI copies this into Sha256). Null or
+    /// empty means no canary is in flight — the normal case, where Sha256 is the build for all.
+    /// Old agents don't read this field and simply use Sha256, so they're never on a canary.</summary>
+    [JsonPropertyName("canarySha256")]
+    public string? CanarySha256 { get; set; }
+
+    /// <summary>Hostnames or machine ids that run <see cref="CanarySha256"/> ahead of the fleet.
+    /// Matched case-insensitively against a machine's id OR its hostname. Empty/null = no canaries,
+    /// so every machine follows Sha256 (today's behaviour).</summary>
+    [JsonPropertyName("canaryMachines")]
+    public List<string>? CanaryMachines { get; set; }
+
+    /// <summary>Hex-only, lower-case form of any hash string (tolerates "sha256:" / casing / spaces).</summary>
+    private static string Normalize(string? sha)
+        => string.IsNullOrWhiteSpace(sha) ? "" : new string(sha.Where(Uri.IsHexDigit).ToArray()).ToLowerInvariant();
+
+    /// <summary>True if this machine is on the canary ring: it's named in <see cref="CanaryMachines"/>
+    /// (by id or hostname) and there's a valid canary build to give it.</summary>
+    public bool IsCanaryMachine(string? machineId, string? hostname)
+    {
+        if (Normalize(CanarySha256).Length != 64) return false;   // no usable canary build -> nobody's a canary
+        if (CanaryMachines is null) return false;
+        foreach (var m in CanaryMachines)
+        {
+            if (string.IsNullOrWhiteSpace(m)) continue;                                                         // ignore blanks
+            var t = m.Trim();
+            if (!string.IsNullOrWhiteSpace(machineId) && string.Equals(t, machineId, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!string.IsNullOrWhiteSpace(hostname) && string.Equals(t, hostname, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>The build THIS machine should be running: the canary build if it's a canary machine,
+    /// otherwise the stable <see cref="Sha256"/>. Returned normalized (lower-case hex), or "" if
+    /// neither is a usable 64-char hash.</summary>
+    public string ResolveSha256For(string? machineId, string? hostname)
+    {
+        if (IsCanaryMachine(machineId, hostname))
+        {
+            var canary = Normalize(CanarySha256);
+            if (canary.Length == 64) return canary;   // a canary machine takes the canary build
+        }
+        return NormalizedSha256();   // everyone else (and canaries with no valid canary build) take the stable build
+    }
+
+    /// <summary>Whether this release is usable at all (stable ring): an entry with no hash or no URL
+    /// can't be verified, and an unverifiable binary is one we refuse to run.</summary>
     public bool IsUsable()
         => Enabled
            && !string.IsNullOrWhiteSpace(ExeUrl)
            && NormalizedSha256().Length == 64;
+
+    /// <summary>Like <see cref="IsUsable"/> but for the build THIS machine resolves to (canary or stable).</summary>
+    public bool IsUsableFor(string? machineId, string? hostname)
+        => Enabled
+           && !string.IsNullOrWhiteSpace(ExeUrl)
+           && ResolveSha256For(machineId, hostname).Length == 64;
 
     /// <summary>The hash in the one form comparisons use: lower-case, no spaces or separators.</summary>
     public string NormalizedSha256()
@@ -63,10 +116,19 @@ public sealed class AgentRelease
     public bool ShouldUpdate(string? currentSha256)
     {
         if (!IsUsable()) return false;
-        var current = string.IsNullOrWhiteSpace(currentSha256)
-            ? ""
-            : new string(currentSha256.Where(Uri.IsHexDigit).ToArray()).ToLowerInvariant();
+        var current = Normalize(currentSha256);
         if (current.Length != 64) return false;   // couldn't hash ourselves; don't guess
         return !string.Equals(current, NormalizedSha256(), StringComparison.Ordinal);
+    }
+
+    /// <summary>Canary-aware version of <see cref="ShouldUpdate(string?)"/>: compares the running build
+    /// against the build THIS machine resolves to (its canary build if it's a canary machine, else the
+    /// stable build). This is what the agent uses; the single-argument overload is the stable-only case.</summary>
+    public bool ShouldUpdate(string? currentSha256, string? machineId, string? hostname)
+    {
+        if (!IsUsableFor(machineId, hostname)) return false;
+        var current = Normalize(currentSha256);
+        if (current.Length != 64) return false;   // couldn't hash ourselves; don't guess
+        return !string.Equals(current, ResolveSha256For(machineId, hostname), StringComparison.Ordinal);
     }
 }

@@ -28,17 +28,31 @@ on:
       - 'Orchestrator.sln'
       - '.github/workflows/publish-agent.yml'
   workflow_dispatch:   # lets you republish by hand without an empty commit
+    inputs:
+      promote:
+        description: 'Promote the current canary build to the WHOLE fleet (no rebuild).'
+        type: boolean
+        default: false
+      canary_machines:
+        description: 'Hostnames/ids that get new builds first, comma-separated. Blank = leave unchanged, "none" = clear (whole fleet again).'
+        type: string
+        default: ''
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     permissions:
       contents: write   # to force-push the dist branch of THIS repo
+    env:
+      # True only on a manual "promote" run: it just flips agent.json's stable hash to the
+      # canary that's already been tested, so it skips the whole build/publish-to-dist path.
+      PROMOTE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.promote && 'true' || 'false' }}
     steps:
       - name: Check out the source
         uses: actions/checkout@v4
 
       - name: Set up .NET 8
+        if: ${{ env.PROMOTE_ONLY != 'true' }}
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -46,9 +60,11 @@ jobs:
       - name: Run the tests
         # A build that fails its tests must never reach the fleet. This is the only gate
         # between a push and every machine you own installing it.
+        if: ${{ env.PROMOTE_ONLY != 'true' }}
         run: dotnet test --configuration Release
 
       - name: Check the scripts parse
+        if: ${{ env.PROMOTE_ONLY != 'true' }}
         # The install/update scripts are load-bearing (self-update runs them to swap the
         # binary) but they're PowerShell, so the C# tests say nothing about them. A syntax
         # error here would only surface on a machine, mid-update. The behavioural tests run
@@ -99,6 +115,7 @@ jobs:
           fi
 
       - name: Publish the win-x64 agent
+        if: ${{ env.PROMOTE_ONLY != 'true' }}
         env:
           SIGNING_PUBLIC_KEY: ${{ steps.signing.outputs.public_key }}
           DATA_PUBLIC_KEY: ${{ vars.AGENT_DATA_PUBLIC_KEY }}
@@ -109,6 +126,7 @@ jobs:
             ${DATA_PUBLIC_KEY:+-p:OrchestratorDataPublicKey=$DATA_PUBLIC_KEY}
 
       - name: Compute the checksum
+        if: ${{ env.PROMOTE_ONLY != 'true' }}
         id: hash
         run: |
           EXE_NAME=$(python3 -c "import json;print(json.load(open('defaults.json'))['exeName'])")
@@ -118,6 +136,7 @@ jobs:
           echo "Published $EXE_NAME with SHA-256 $SHA"
 
       - name: Publish the binary to the dist branch
+        if: ${{ env.PROMOTE_ONLY != 'true' }}
         env:
           EXE_NAME: ${{ steps.hash.outputs.exe_name }}
         run: |
@@ -141,8 +160,9 @@ jobs:
         env:
           CONTROL_TOKEN: ${{ secrets.CONTROL_REPO_TOKEN }}
           CONTROL_REPO: ${{ vars.CONTROL_REPO }}
-          EXE_NAME: ${{ steps.hash.outputs.exe_name }}
           SHA256: ${{ steps.hash.outputs.sha256 }}
+          PROMOTE: ${{ env.PROMOTE_ONLY }}
+          CANARY_MACHINES_INPUT: ${{ inputs.canary_machines }}
         run: |
           if [ -z "$CONTROL_TOKEN" ] || [ -z "$CONTROL_REPO" ]; then
             echo "::error::CONTROL_REPO_TOKEN secret or CONTROL_REPO variable is not set."
@@ -150,22 +170,19 @@ jobs:
             echo "::error::See docs/SETUP.md, 'Automatic agent updates'."
             exit 1
           fi
+          # The exe name (and so the dist download URL) comes from defaults.json in THIS checkout,
+          # not from the build step — the build step is skipped on a promote-only run.
+          EXE_NAME=$(python3 -c "import json;print(json.load(open('defaults.json'))['exeName'])")
+          export EXE_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/dist/${EXE_NAME}"
+          export COMMIT="${GITHUB_SHA:0:12}"
+          # Keep a copy of the record writer before we cd away from the source checkout.
+          cp .github/scripts/record-agent-release.py "$RUNNER_TEMP/record-agent-release.py"
           rm -rf /tmp/control
           git clone -q --depth 1 "https://x-access-token:${CONTROL_TOKEN}@github.com/${CONTROL_REPO}.git" /tmp/control
           cd /tmp/control
-          python3 - <<PY
-          import json, os, datetime
-          release = {
-              "sha256": os.environ["SHA256"],
-              "exeUrl": f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/dist/{os.environ['EXE_NAME']}",
-              "commit": os.environ["GITHUB_SHA"][:12],
-              "publishedUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              "enabled": True,
-          }
-          with open("agent.json", "w") as f:
-              json.dump(release, f, indent=2)
-              f.write("\n")
-          PY
+          # Writes agent.json with the canary-ring logic (new build -> canary, or whole fleet when
+          # no canaries; promote -> stable := canary). See the script for the full rules.
+          python3 "$RUNNER_TEMP/record-agent-release.py"
           # Sign agent.json in the same format the console uses (see ControlFileVerifier.cs):
           #   orchestrator-sign-v1\n<path>\n<signedUtc>\n<sha256 hex of the file>
           # signed with ECDSA P-256 / SHA-256, DER, base64. Never older than the last signature,
@@ -187,14 +204,24 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add agent.json
           # Nothing to commit when a rebuild is byte-identical, which is not a failure.
-          git diff --staged --quiet || git commit -q -m "agent: publish build ${GITHUB_SHA:0:12}"
+          if [ "$PROMOTE" = "true" ]; then MSG="agent: promote canary to the whole fleet"; else MSG="agent: publish build ${GITHUB_SHA:0:12}"; fi
+          git diff --staged --quiet || git commit -q -m "$MSG"
           git push -q origin HEAD
 
       - name: Summary
         run: |
-          echo "### Agent published" >> "$GITHUB_STEP_SUMMARY"
-          echo "SHA-256: \`${{ steps.hash.outputs.sha256 }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Every machine with AutoUpdate enabled will install this within one sync interval." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PROMOTE_ONLY" = "true" ]; then
+            echo "### Canary promoted" >> "$GITHUB_STEP_SUMMARY"
+            echo "The build the canary machines were running is now the stable build for the whole fleet. No rebuild was done." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Agent published" >> "$GITHUB_STEP_SUMMARY"
+            echo "SHA-256: \`${{ steps.hash.outputs.sha256 }}\`" >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "${{ inputs.canary_machines }}" ] && [ "${{ inputs.canary_machines }}" != "none" ]; then
+              echo "Canary machines: \`${{ inputs.canary_machines }}\` take this first. Run this workflow again with **promote** to roll it out to everyone." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Every machine with AutoUpdate enabled will install this within one sync interval (no canary ring configured)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           if [ -n "${{ steps.signing.outputs.public_key }}" ]; then
             echo "Signed control files: **enforced** by this build." >> "$GITHUB_STEP_SUMMARY"
           else
