@@ -367,6 +367,8 @@ public sealed class SyncService : ISyncService   // the actual implementation
                     cmd.Action, cmd.Id, cmd.RequestedUtc ?? "?");   // consumed, never run
             else if (string.Equals(cmd.Action?.Trim(), "uninstall", StringComparison.OrdinalIgnoreCase))
                 await UninstallAgentAsync(cmd, machine, ct);
+            else if (string.Equals(cmd.Action?.Trim(), "uninstall-program", StringComparison.OrdinalIgnoreCase))
+                UninstallProgram(cmd);
             else
                 ExecuteCommand(cmd);
         }
@@ -550,6 +552,45 @@ public sealed class SyncService : ISyncService   // the actual implementation
         catch (Exception ex)
         {
             _log.LogError(ex, "Failed to execute {Action} command", cmd.Action);
+        }
+    }
+
+    /// <summary>Remove a named program from this machine (the "uninstall the blocker" helper). The
+    /// operator names the program in the console; the agent finds its "Programs and Features" entry
+    /// and runs its uninstall command as SYSTEM. Only an exact display-name match is removed, and a
+    /// silent command is preferred so nothing hangs waiting for a dialog in the windowless service
+    /// session. Everything failure-mode logs and returns; it never throws into the sync loop.</summary>
+    private void UninstallProgram(MachineCommand cmd)
+    {
+        if (!OperatingSystem.IsWindows()) return;   // the registry + uninstallers are Windows-only
+
+        var target = cmd.Target?.Trim();
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            _log.LogWarning("uninstall-program command (id {Id}) has no target program name; ignoring", cmd.Id);
+            return;
+        }
+
+        try
+        {
+            var entries = SecurityInventory.GetUninstallEntries();
+            var command = ProgramUninstaller.Resolve(entries, target, out var reason);
+            if (command is null)
+            {
+                _log.LogWarning("uninstall-program '{Target}' (id {Id}): {Reason}", target, cmd.Id, reason);
+                return;
+            }
+
+            if (!command.IsSilent)
+                _log.LogWarning("uninstall-program '{Target}': no silent uninstall is available; running '{Exe}' may need a desktop and could do nothing from the service session",
+                    target, command.Executable);
+
+            _log.LogWarning("uninstall-program '{Target}' (id {Id}): running {Exe} {Args}", target, cmd.Id, command.Executable, command.Arguments);
+            Process.Start(new ProcessStartInfo(command.Executable, command.Arguments) { UseShellExecute = false, CreateNoWindow = true });
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "uninstall-program '{Target}' (id {Id}) failed", target, cmd.Id);
         }
     }
 

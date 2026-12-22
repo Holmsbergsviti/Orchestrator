@@ -154,4 +154,44 @@ public static class SecurityInventory
         }
         return Normalize(names);
     }
+
+    /// <summary>The same "Programs and Features" entries as <see cref="GetInstalledPrograms"/>, but
+    /// carrying the uninstall command(s) too, so the operator can ask a machine to remove a named
+    /// blocker. Read-only (this only reads the registry; nothing is uninstalled here). The actual
+    /// matching and silent-command building live in <see cref="ProgramUninstaller"/> so they can be
+    /// unit-tested without a registry.</summary>
+    public static List<UninstallEntry> GetUninstallEntries()
+    {
+        var entries = new List<UninstallEntry>();
+        foreach (var (hive, subKey) in new[]
+        {
+            (Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
+        })
+        {
+            try
+            {
+                using var key = hive.OpenSubKey(subKey);
+                if (key is null) continue;
+                foreach (var sub in key.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using var entry = key.OpenSubKey(sub);
+                        if (entry?.GetValue("SystemComponent") is int sc && sc == 1) continue;   // OS-internal: skip
+                        var name = entry?.GetValue("DisplayName") as string;
+                        if (string.IsNullOrWhiteSpace(name)) continue;
+                        entries.Add(new UninstallEntry(
+                            name.Trim(),
+                            entry?.GetValue("UninstallString") as string,
+                            entry?.GetValue("QuietUninstallString") as string));
+                    }
+                    catch { /* one odd subkey shouldn't stop the whole scan */ }
+                }
+            }
+            catch { /* this view not present/readable on this machine: skip it */ }
+        }
+        return entries;
+    }
 }
