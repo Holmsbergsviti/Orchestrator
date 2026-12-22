@@ -84,6 +84,8 @@ public sealed class MachineView
     public string MachineId { get; set; } = "";
     public string Hostname { get; set; } = "";
     public string? Label { get; set; }
+    /// <summary>Operator-assigned tags for grouping/filtering (console-owned, stored in fleet.json).</summary>
+    public List<string> Tags { get; set; } = new();
     public string? Os { get; set; }
     public string? AgentVersion { get; set; }
     /// <summary>SHA-256 of the exe this machine is running, so the UI can tell which machines
@@ -139,6 +141,15 @@ public sealed class SaveRequest
 {
     [JsonPropertyName("programTargets")] public List<ProgramTarget> ProgramTargets { get; set; } = new();
     [JsonPropertyName("labels")] public Dictionary<string, string> Labels { get; set; } = new();
+    /// <summary>Per-machine tags (machine id -> tag list). Written to fleet.json alongside labels.</summary>
+    [JsonPropertyName("tags")] public Dictionary<string, List<string>> Tags { get; set; } = new();
+}
+
+/// <summary>Request to send one admin command to several machines at once.</summary>
+public sealed class BulkCommandRequest
+{
+    [JsonPropertyName("machineIds")] public List<string> MachineIds { get; set; } = new();
+    [JsonPropertyName("action")] public string Action { get; set; } = "";
 }
 
 public sealed class ProgramTarget
@@ -400,8 +411,10 @@ public sealed class ControlRepo
             foreach (var n in progs.OfType<JsonObject>()) programNodes.Add(n);
         }
 
-        // --- friendly labels (from fleet.json on the main branch) ---
-        var labels = LoadLabels(_git.ReadFileFromRef(MainRef, FleetLabelsPath));
+        // --- friendly labels + tags (from fleet.json on the main branch) ---
+        var fleetJson = _git.ReadFileFromRef(MainRef, FleetLabelsPath);
+        var labels = LoadLabels(fleetJson);
+        var tags = LoadTags(fleetJson);
 
         // --- the agent build the fleet is supposed to be on (agent.json, written by CI) ---
         resp.ExpectedAgentSha256 = ReadExpectedAgentSha();
@@ -412,7 +425,7 @@ public sealed class ControlRepo
             resp.Warnings.Add($"No machines have reported yet (branch '{_opt.FleetStateBranch}' is empty or missing).");
 
         resp.Machines = heartbeats
-            .Select(hb => ToMachineView(hb, labels, ReadLatestScreenshotMeta(hb.MachineId), CheckRelayKey(hb, resp.Warnings)))
+            .Select(hb => ToMachineView(hb, labels, tags, ReadLatestScreenshotMeta(hb.MachineId), CheckRelayKey(hb, resp.Warnings)))
             .OrderByDescending(m => m.Online)
             .ThenBy(m => m.Label ?? m.Hostname, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -454,12 +467,23 @@ public sealed class ControlRepo
         root["lastUpdated"] = DateTimeOffset.UtcNow.ToString("O");   // stamp the edit
         File.WriteAllText(manifestFull, root.ToJsonString(JsonWrite));
 
-        // fleet.json: friendly labels (console-owned).
+        // fleet.json: friendly labels + tags (console-owned).
         var fleetFull = Path.Combine(_opt.ControlRepoPath, FleetLabelsPath);
         var labelObj = new JsonObject();
         foreach (var kv in req.Labels)
             if (!string.IsNullOrWhiteSpace(kv.Value)) labelObj[kv.Key] = kv.Value;
-        File.WriteAllText(fleetFull, new JsonObject { ["labels"] = labelObj }.ToJsonString(JsonWrite));
+        var tagObj = new JsonObject();
+        foreach (var kv in req.Tags)
+        {
+            var normalized = NormalizeTags(kv.Value ?? new List<string>());
+            if (normalized.Count == 0) continue;   // no tags -> no entry, so the file stays tidy
+            // Build via the implicit string->JsonNode conversion (not Add<T>, which needs a
+            // serializer type resolver our write options don't carry and throws at ToJsonString).
+            tagObj[kv.Key] = new JsonArray(normalized.Select(t => (JsonNode)t).ToArray());
+        }
+        var fleetObj = new JsonObject { ["labels"] = labelObj };
+        if (tagObj.Count > 0) fleetObj["tags"] = tagObj;   // only add the section when there's something in it
+        File.WriteAllText(fleetFull, fleetObj.ToJsonString(JsonWrite));
 
         if (_git.IsClean())
             return new SaveResult { Ok = true, Message = "No changes to save.", Commit = null };
@@ -701,6 +725,57 @@ public sealed class ControlRepo
                     ? "Uninstall sent: the agent removes itself on the machine's next sync (the PC has to be on within the hour), then it leaves this list."
                     : $"{action} sent — runs on the machine's next sync (~1 cycle, 15s delay)."
             };
+        }
+        catch (GitException ex) { return Fail($"Commit/push failed: {ex.Message}"); }
+    }
+
+    /// <summary>Send one admin command (shutdown/restart/screenshot) to several machines in a SINGLE
+    /// signed commit, so a bulk action is one push, not one per machine. Shutdown/restart land in
+    /// commands.json; screenshot lands in screenshots. Wake stays its own path (SendWakeAsync).</summary>
+    public Task<SaveResult> SendBulkCommandAsync(List<string> machineIds, string action, CancellationToken ct)
+        => MutateAsync(() => SendBulkCommandCoreAsync(machineIds, action, ct), m => new SaveResult { Ok = false, Message = m }, ct);
+
+    private async Task<SaveResult> SendBulkCommandCoreAsync(List<string> machineIds, string action, CancellationToken ct)
+    {
+        action = (action ?? string.Empty).Trim().ToLowerInvariant();
+        if (action is not ("shutdown" or "restart" or "screenshot")) return Fail("Bulk action must be 'shutdown', 'restart' or 'screenshot'.");
+        var ids = (machineIds ?? new List<string>()).Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (ids.Count == 0) return Fail("No machines selected.");
+
+        var err = await PrepareCleanMainAsync(ct);
+        if (err is not null) return Fail(err);
+
+        const string cmdPath = "commands.json";
+        var full = Path.Combine(_opt.ControlRepoPath, cmdPath);
+        var root = File.Exists(full)
+            ? (JsonNode.Parse(File.ReadAllText(full), NodeOpts) as JsonObject ?? new JsonObject())
+            : new JsonObject();
+
+        var isScreenshot = action == "screenshot";
+        var bucketName = isScreenshot ? "screenshots" : "commands";
+        if (root[bucketName] is not JsonObject bucket) { bucket = new JsonObject(); root[bucketName] = bucket; }
+        var validFor = isScreenshot ? ScreenshotValidFor : CommandValidFor;
+
+        foreach (var id in ids)
+        {
+            var entry = new JsonObject
+            {
+                ["id"] = Guid.NewGuid().ToString("N"),   // fresh nonce per machine = run once each
+                ["requestedUtc"] = DateTimeOffset.UtcNow.ToString("O"),
+                ["expiresUtc"] = DateTimeOffset.UtcNow.Add(validFor).ToString("O")
+            };
+            if (!isScreenshot) entry["action"] = action;   // screenshots carry no action field
+            bucket[id] = entry;
+        }
+        File.WriteAllText(full, root.ToJsonString(JsonWrite));
+
+        try
+        {
+            // Subject mirrors the wake form so ActivityLog can show it (see ActivityLog.Parse).
+            var sha = await CommitSignedAsync(
+                $"console: {action} {ids.Count} machine(s): {string.Join(",", ids)} ({DateTimeOffset.UtcNow:u})", new[] { cmdPath }, ct);
+            return new SaveResult { Ok = true, Commit = sha, Message = $"{action} sent to {ids.Count} machine(s) — runs on each machine's next sync." };
         }
         catch (GitException ex) { return Fail($"Commit/push failed: {ex.Message}"); }
     }
@@ -1418,6 +1493,30 @@ public sealed class ControlRepo
         return result;
     }
 
+    /// <summary>Per-machine tags from fleet.json's "tags" object (machine id -> array of strings).
+    /// Tolerates a missing/malformed section the same way labels do.</summary>
+    private static Dictionary<string, List<string>> LoadTags(string? fleetJson)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(fleetJson)) return result;
+        try
+        {
+            if (JsonNode.Parse(fleetJson, NodeOpts) is JsonObject root && root["tags"] is JsonObject tags)
+                foreach (var kv in tags)
+                    if (kv.Value is JsonArray arr)
+                        result[kv.Key] = NormalizeTags(arr.Where(x => x is not null).Select(x => x!.GetValue<string>()));
+        }
+        catch { /* malformed fleet.json -> no tags */ }
+        return result;
+    }
+
+    /// <summary>Tidy a tag list: trim, drop blanks, de-duplicate case-insensitively, sort. So the
+    /// same set always serializes the same way (no spurious diffs) and the UI shows them tidily.</summary>
+    public static List<string> NormalizeTags(IEnumerable<string> tags)
+        => tags.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim())
+               .Distinct(StringComparer.OrdinalIgnoreCase)
+               .OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
+
     private static ProgramView ToProgramView(JsonObject prog)
     {
         var target = ReadTarget(prog["target"]);
@@ -1473,14 +1572,16 @@ public sealed class ControlRepo
         }
     }
 
-    private static MachineView ToMachineView(HeartbeatFile hb, Dictionary<string, string> labels, ScreenshotMeta? shot, string relayKey)
+    private static MachineView ToMachineView(HeartbeatFile hb, Dictionary<string, string> labels, Dictionary<string, List<string>> tags, ScreenshotMeta? shot, string relayKey)
     {
         labels.TryGetValue(hb.MachineId, out var label);
+        tags.TryGetValue(hb.MachineId, out var machineTags);
         return new MachineView
         {
             MachineId = hb.MachineId,
             Hostname = hb.Hostname,
             Label = label,
+            Tags = machineTags ?? new List<string>(),
             Os = hb.Os,
             AgentVersion = hb.AgentVersion,
             AgentSha256 = hb.AgentSha256,

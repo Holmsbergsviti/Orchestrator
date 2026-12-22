@@ -42,6 +42,8 @@ public static partial class ActivityLog
     private static partial Regex MachineRx();
     [GeneratedRegex(@"^wake \d+ machine\(s\)(?:: (?<ids>\S+))?$")]
     private static partial Regex WakeRx();
+    [GeneratedRegex(@"^(?<k>shutdown|restart|screenshot) \d+ machine\(s\)(?:: (?<ids>\S+))?$")]
+    private static partial Regex BulkRx();
     [GeneratedRegex(@"^(?<k>run-now|add program|delete program) (?<p>.+)$")]
     private static partial Regex ProgramRx();
     [GeneratedRegex(@"^removed machine (?<host>.+) \((?<id>[^)]+)\)$")]
@@ -60,6 +62,8 @@ public static partial class ActivityLog
 
         if (UninstallProgramRx().Match(what) is { Success: true } up)
             return Make("uninstall-program", new[] { up.Groups["id"].Value }, up.Groups["p"].Value);
+        if (BulkRx().Match(what) is { Success: true } b)   // one bulk command aimed at several machines
+            return Make(b.Groups["k"].Value, b.Groups["ids"].Success ? b.Groups["ids"].Value.Split(',', StringSplitOptions.RemoveEmptyEntries) : null);
         if (PowerRx().Match(what) is { Success: true } p) return Make(p.Groups["k"].Value, new[] { p.Groups["id"].Value });
         if (MachineRx().Match(what) is { Success: true } r)
             return Make(r.Groups["k"].Value == "remote-session" ? "remote" : "screenshot", new[] { r.Groups["id"].Value });
