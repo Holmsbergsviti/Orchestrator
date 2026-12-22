@@ -72,6 +72,14 @@ VPN/proxy clients, parental-control suites and other software that never registe
 Security Center, which is often what's actually blocking outbound connections on a second-hand PC).
 Both are read-only diagnostics; neither changes anything on the machine.
 
+Once you've identified a leftover program that's getting in the way, the same **AV / Security**
+dialog has an **Uninstall a blocker** box: type the program's name *exactly* as the Log /
+"Programs and Features" shows it and press Uninstall. The agent finds that entry and runs its own
+uninstaller as SYSTEM on the machine's next sync, preferring a silent/quiet uninstall so nothing
+hangs on a dialog in the service's session. It removes an **exact name match only** (never a
+partial one), so if nothing happens, check the name against the Log. Use it only on machines you
+own — it's a real uninstall, not a diagnostic.
+
 If a machine can't reach GitHub at all for several sync cycles in a row (`LanRelayFailureThreshold`,
 default 5), and `LanRelayEnabled` is on for both it and at least one other machine on the same
 physical network, it broadcasts a request for help on UDP port `lanRelayPort` (defaults.json,

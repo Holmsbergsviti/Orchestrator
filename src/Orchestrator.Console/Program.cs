@@ -340,6 +340,18 @@ app.MapPost("/api/command", async (CommandRequest req, ControlRepo r, Cancellati
     catch (GitException ex) { return Results.Problem(ex.Message, statusCode: 502, title: "git error"); }
 });
 
+// Ask a machine to uninstall a named program (a leftover blocker): the agent removes an exact
+// "Programs and Features" name match as SYSTEM on its next sync.
+app.MapPost("/api/uninstall-program", async (UninstallProgramRequest req, ControlRepo r, CancellationToken ct) =>
+{
+    try
+    {
+        var result = await r.SendUninstallProgramAsync(req.MachineId, req.Program, ct);
+        return result.Ok ? Results.Ok(result) : Results.BadRequest(result);
+    }
+    catch (GitException ex) { return Results.Problem(ex.Message, statusCode: 502, title: "git error"); }
+});
+
 // Take a machine off the list (its agent, if still running, will simply report again).
 app.MapPost("/api/machine/forget", async (ForgetRequest req, ControlRepo r, CancellationToken ct) =>
 {

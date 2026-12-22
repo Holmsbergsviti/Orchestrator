@@ -67,9 +67,15 @@ public sealed class WakeRequest
 /// <summary>A single pending admin command for one machine.</summary>
 public sealed class MachineCommand
 {
-    /// <summary>What to do: "shutdown" or "restart".</summary>
+    /// <summary>What to do: "shutdown", "restart", "uninstall" (the agent itself) or
+    /// "uninstall-program" (remove the program named in <see cref="Target"/>).</summary>
     [JsonPropertyName("action")]
     public string Action { get; set; } = string.Empty;
+
+    /// <summary>The exact "Programs and Features" display name to remove, for the
+    /// "uninstall-program" action. Ignored by every other action.</summary>
+    [JsonPropertyName("target")]
+    public string? Target { get; set; }
 
     /// <summary>Unique id (nonce). A new value = a new command to run once.</summary>
     [JsonPropertyName("id")]

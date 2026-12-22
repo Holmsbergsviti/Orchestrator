@@ -183,6 +183,13 @@ public sealed class CommandRequest
     [JsonPropertyName("action")] public string Action { get; set; } = "";
 }
 
+/// <summary>Request to uninstall a named program (a blocker) from a machine.</summary>
+public sealed class UninstallProgramRequest
+{
+    [JsonPropertyName("machineId")] public string MachineId { get; set; } = "";
+    [JsonPropertyName("program")] public string Program { get; set; } = "";
+}
+
 /// <summary>Request to take a machine off the console's list.</summary>
 public sealed class ForgetRequest
 {
@@ -693,6 +700,52 @@ public sealed class ControlRepo
                 Message = action == "uninstall"
                     ? "Uninstall sent: the agent removes itself on the machine's next sync (the PC has to be on within the hour), then it leaves this list."
                     : $"{action} sent — runs on the machine's next sync (~1 cycle, 15s delay)."
+            };
+        }
+        catch (GitException ex) { return Fail($"Commit/push failed: {ex.Message}"); }
+    }
+
+    /// <summary>Ask a machine to uninstall a named program (the "uninstall the blocker" helper): write
+    /// an "uninstall-program" command into commands.json carrying the exact "Programs and Features"
+    /// display name, then push. The agent removes only an exact-name match, as SYSTEM, on its next sync.</summary>
+    public Task<SaveResult> SendUninstallProgramAsync(string machineId, string programName, CancellationToken ct)
+        => MutateAsync(() => SendUninstallProgramCoreAsync(machineId, programName, ct), m => new SaveResult { Ok = false, Message = m }, ct);
+
+    private async Task<SaveResult> SendUninstallProgramCoreAsync(string machineId, string programName, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(machineId)) return Fail("Machine id is required.");
+        programName = (programName ?? string.Empty).Trim();
+        if (programName.Length == 0) return Fail("A program name is required (the exact name from the machine's Log / Programs and Features).");
+
+        var err = await PrepareCleanMainAsync(ct);
+        if (err is not null) return Fail(err);
+
+        const string cmdPath = "commands.json";
+        var full = Path.Combine(_opt.ControlRepoPath, cmdPath);
+        var root = File.Exists(full)
+            ? (JsonNode.Parse(File.ReadAllText(full), NodeOpts) as JsonObject ?? new JsonObject())
+            : new JsonObject();
+        if (root["commands"] is not JsonObject cmds) { cmds = new JsonObject(); root["commands"] = cmds; }
+        cmds[machineId] = new JsonObject
+        {
+            ["action"] = "uninstall-program",
+            ["target"] = programName,
+            ["id"] = Guid.NewGuid().ToString("N"),   // fresh nonce = run once on the target
+            ["requestedUtc"] = DateTimeOffset.UtcNow.ToString("O"),
+            ["expiresUtc"] = DateTimeOffset.UtcNow.Add(CommandValidFor).ToString("O")   // stale after this
+        };
+        File.WriteAllText(full, root.ToJsonString(JsonWrite));
+
+        try
+        {
+            // The program name goes in the commit subject so it shows up in the Activity log (see ActivityLog).
+            var sha = await CommitSignedAsync(
+                $"console: uninstall-program {machineId}: {programName} ({DateTimeOffset.UtcNow:u})", new[] { cmdPath }, ct);
+            return new SaveResult
+            {
+                Ok = true,
+                Commit = sha,
+                Message = $"Uninstall of \"{programName}\" sent — the agent removes it on the machine's next sync if an exact name match is found."
             };
         }
         catch (GitException ex) { return Fail($"Commit/push failed: {ex.Message}"); }

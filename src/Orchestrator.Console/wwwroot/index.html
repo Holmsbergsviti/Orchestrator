@@ -261,6 +261,14 @@
         unreachable, check this first — then the machine's full installed-programs list in its
         <a href="#" id="avLogLink">Log</a> (refreshed roughly every 6 hours) for anything else that could
         be blocking it, such as a firewall or VPN client that never registers as antivirus.</small>
+      <h3>Uninstall a blocker</h3>
+      <small class="muted">Remove a leftover program from this machine (it runs the program's own
+        uninstaller as SYSTEM on the next sync). Type the name <em>exactly</em> as it appears in the
+        machine's <a href="#" id="avUninstallLogLink">Log</a> / Programs and Features — an exact match only.</small>
+      <div class="row" style="display:flex; gap:6px; margin-top:6px;">
+        <input type="text" id="avUninstallName" placeholder="e.g. Avast Free Antivirus" style="flex:1;" />
+        <button id="avUninstallBtn" class="danger" type="button">Uninstall</button>
+      </div>
       <div class="actions"><button id="avClose">Close</button></div>
     </div>
   </div>
@@ -631,7 +639,26 @@
       $('#fwEmpty').hidden = fw.length > 0;
 
       $('#avLogLink').href = '/api/log/' + encodeURIComponent(m.machineId);
+      $('#avUninstallLogLink').href = '/api/log/' + encodeURIComponent(m.machineId);
+      $('#avUninstallName').value = '';
+      $('#avUninstallBtn').onclick = () => uninstallProgram(m);
       $('#avDlg').hidden = false;
+    }
+
+    // Ask a machine to uninstall a named program (a leftover blocker). Exact-name match only.
+    async function uninstallProgram(m) {
+      const name = ($('#avUninstallName').value || '').trim();
+      if (!name) { toast('Type the exact program name first (from the Log).', true); return; }
+      if (!await askConfirm(`Uninstall "${name}" from "${m.label || m.hostname}"?\n\nThe agent runs that program's uninstaller as SYSTEM on the machine's next sync, only if an exact name match is found. This can't be undone from here.`, true)) return;
+      try {
+        const r = await fetch('/api/uninstall-program', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ machineId: m.machineId, program: name })
+        });
+        const res = await r.json().catch(() => ({ message: r.statusText }));
+        if (r.ok && res.ok) { toast(res.commit ? `Uninstall sent · ${res.commit}` : (res.message || 'Uninstall sent')); closeAv(); }
+        else toast('Uninstall failed: ' + (res.message || res.detail || 'unknown error'), true);
+      } catch (e) { toast('Uninstall failed: ' + e.message, true); }
     }
     function closeAv() { $('#avDlg').hidden = true; }
     $('#avClose').onclick = closeAv;
@@ -658,9 +685,10 @@
         const fwOff = (m.firewallProfiles || []).some(l => /:\s*OFF$/i.test(l));
         const avBtnLabel = avCount > 0 ? `AV (${avCount})` : 'Security';
         const grid = el('div', { className: 'power' }, [
-          ...((avCount > 0 || (m.firewallProfiles || []).length > 0) ? [el('button', {
+          el('button', {
             type: 'button', textContent: avBtnLabel, className: fwOff ? 'warn' : '',
-            title: 'Antivirus and firewall state this PC reports (read-only)', onclick: () => openAv(m) })] : []),
+            title: 'Antivirus and firewall state this PC reports, and uninstall a leftover blocker',
+            onclick: () => openAv(m) }),
           el('button', { type: 'button', textContent: 'Shut down', title: 'Power off this machine on its next sync',
             onclick: () => sendCommand(m, 'shutdown') }),
           el('button', { type: 'button', textContent: 'Restart', title: 'Reboot this machine on its next sync',

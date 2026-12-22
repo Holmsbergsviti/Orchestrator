@@ -20,8 +20,8 @@ public sealed class ActivityEntry
 {
     /// <summary>When it happened (the commit's own timestamp, ISO 8601).</summary>
     public string Utc { get; set; } = "";
-    /// <summary>shutdown | restart | uninstall | remote | screenshot | wake | run-now | add-program |
-    /// delete-program | save | removed.</summary>
+    /// <summary>shutdown | restart | uninstall | uninstall-program | remote | screenshot | wake |
+    /// run-now | add-program | delete-program | save | removed.</summary>
     public string Kind { get; set; } = "";
     /// <summary>Machines it was aimed at (ids). Empty for things about programs.</summary>
     public List<string> MachineIds { get; set; } = new();
@@ -36,6 +36,8 @@ public static partial class ActivityLog
     private static partial Regex SubjectRx();
     [GeneratedRegex(@"^(?<k>shutdown|restart|uninstall) (?<id>\S+)$")]
     private static partial Regex PowerRx();
+    [GeneratedRegex(@"^uninstall-program (?<id>\S+): (?<p>.+)$")]
+    private static partial Regex UninstallProgramRx();
     [GeneratedRegex(@"^(?<k>remote-session|screenshot) (?<id>\S+)$")]
     private static partial Regex MachineRx();
     [GeneratedRegex(@"^wake \d+ machine\(s\)(?:: (?<ids>\S+))?$")]
@@ -56,6 +58,8 @@ public static partial class ActivityLog
         ActivityEntry Make(string kind, IEnumerable<string>? ids = null, string? detail = null)
             => new() { Utc = utc, Kind = kind, MachineIds = ids?.ToList() ?? new(), Detail = detail, Commit = commit.Length > 7 ? commit[..7] : commit };
 
+        if (UninstallProgramRx().Match(what) is { Success: true } up)
+            return Make("uninstall-program", new[] { up.Groups["id"].Value }, up.Groups["p"].Value);
         if (PowerRx().Match(what) is { Success: true } p) return Make(p.Groups["k"].Value, new[] { p.Groups["id"].Value });
         if (MachineRx().Match(what) is { Success: true } r)
             return Make(r.Groups["k"].Value == "remote-session" ? "remote" : "screenshot", new[] { r.Groups["id"].Value });
