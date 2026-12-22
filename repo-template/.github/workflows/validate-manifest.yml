@@ -1,0 +1,106 @@
+# =====================================================================================
+# FILE PURPOSE (in plain terms):
+#   Stops a broken manifest from ever reaching the fleet. It runs in your CONTROL repo
+#   on every push (and pull request) that touches manifest.json or commands.json, and
+#   fails the check — emailing you — when it finds a problem, BEFORE any agent fetches it.
+#
+#   What it checks:
+#     - manifest.json and commands.json are valid JSON at all.
+#     - manifest.json matches schemas/manifest-schema.json (shape, required fields, types).
+#     - program ids are unique (JSON Schema can't express that across array items, so it's
+#       an explicit check here) — a duplicate used to crash every agent's sync.
+#     - every active program has installPath + fileName and a download source (url or path).
+#
+#   These are deliberately the SAME rules the agent enforces at fetch time
+#   (ManifestValidator.cs) and the console enforces before it saves. This is the earliest
+#   of the three gates: it catches a hand-edit made straight on GitHub.
+#
+#   This belongs in your CONTROL repo, next to the files it checks. The agent/console
+#   code repo ships it here in repo-template/ so a freshly-created control repo has it.
+# =====================================================================================
+
+name: Validate control files
+
+on:
+  push:
+    paths:
+      - 'manifest.json'
+      - 'commands.json'
+      - 'schemas/manifest-schema.json'
+      - '.github/workflows/validate-manifest.yml'
+  pull_request:
+    paths:
+      - 'manifest.json'
+      - 'commands.json'
+      - 'schemas/manifest-schema.json'
+  workflow_dispatch:   # ...and on demand, for testing
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the control repo
+        uses: actions/checkout@v4
+
+      - name: Install the JSON Schema validator
+        run: pip install --quiet jsonschema
+
+      - name: Validate manifest.json and commands.json
+        run: |
+          python3 - <<'PY'
+          import json, sys
+
+          problems = []
+
+          def load(path, required=True):
+              try:
+                  with open(path) as f:
+                      return json.load(f)
+              except FileNotFoundError:
+                  if required:
+                      problems.append(f"{path} is missing")
+                  return None
+              except json.JSONDecodeError as e:
+                  problems.append(f"{path} is not valid JSON: {e}")
+                  return None
+
+          manifest = load("manifest.json")
+          # commands.json is optional and console-managed; we only check it parses.
+          load("commands.json", required=False)
+          schema = load("schemas/manifest-schema.json", required=False)
+
+          if manifest is not None and schema is not None:
+              from jsonschema import Draft7Validator
+              for err in sorted(Draft7Validator(schema).iter_errors(manifest), key=lambda e: e.path):
+                  where = "/".join(str(p) for p in err.path) or "(root)"
+                  problems.append(f"manifest.json at {where}: {err.message}")
+
+          # Rules JSON Schema can't express, mirrored from the agent's ManifestValidator:
+          if isinstance(manifest, dict):
+              programs = manifest.get("programs") or []
+              seen = {}
+              for i, p in enumerate(programs):
+                  if not isinstance(p, dict):
+                      continue
+                  pid = (p.get("id") or "").strip()
+                  label = f"program '{pid}'" if pid else f"program #{i + 1}"
+                  if pid:
+                      key = pid.lower()
+                      if key in seen:
+                          problems.append(f"duplicate program id '{pid}' (ids must be unique)")
+                      seen[key] = True
+                  if (p.get("status") or "active") == "active":
+                      if not (p.get("url") or p.get("path")):
+                          problems.append(f"{label}: active program has neither 'url' nor 'path' to download from")
+
+          if problems:
+              print("Control files are NOT valid:\n")
+              for pr in problems:
+                  print(f"  - {pr}")
+              sys.exit(1)
+
+          print("Control files are valid.")
+          PY

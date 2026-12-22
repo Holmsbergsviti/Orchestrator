@@ -128,8 +128,17 @@ public sealed class ManifestService : IManifestService   // the actual implement
     public SyncPlan BuildPlan(Manifest remote, Manifest? local, Dictionary<string, string> checksumCache)
     {
         var plan = new SyncPlan();   // the to-do list we're going to fill in
-        var localById = (local?.Programs ?? new List<ProgramEntry>())   // index the last-applied programs by id...
-            .ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase); // ...for quick lookups (case-insensitive)
+        // Index the last-applied programs by id for quick lookups. Built defensively (last entry
+        // wins, blanks skipped) rather than with ToDictionary: a corrupt baseline cache with a
+        // duplicate or blank id must never throw here and wedge every future cycle. The remote
+        // manifest is screened by ManifestValidator before we ever get here, so this only guards
+        // against a cache that was already on disk from before that screening existed.
+        var localById = new Dictionary<string, ProgramEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in local?.Programs ?? new List<ProgramEntry>())
+        {
+            if (string.IsNullOrWhiteSpace(p.Id)) continue;   // a blank id can't be looked up; skip it
+            localById[p.Id] = p;                              // last one wins on a duplicate
+        }
 
         foreach (var prog in remote.ActivePrograms)   // look at every program GitHub says should be active
         {

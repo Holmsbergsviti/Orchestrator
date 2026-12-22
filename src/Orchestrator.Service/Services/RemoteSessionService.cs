@@ -54,6 +54,10 @@ public sealed class RemoteSessionService : IRemoteSessionService
     private static readonly TimeSpan ErrorDisplay = TimeSpan.FromSeconds(20);          // how long a failure stays on screen
     private const int ConnectAttempts = 3;   // the console may be restarting right as the task fires
 
+    // The largest WebSocket message the receive loop will reassemble: a sent file is base64 (~4/3)
+    // plus JSON and, when sealed, the cipher overhead. One file per message, so this bounds memory.
+    private const int MaxReceiveMessageBytes = 16 * 1024 * 1024;
+
     private static readonly TimeSpan DeadlineBroadcast = TimeSpan.FromSeconds(5);       // how often the viewer is re-told the deadline
 
     private const string ConnectingText = "Remote control — connecting…";
@@ -76,6 +80,12 @@ public sealed class RemoteSessionService : IRemoteSessionService
     // to the socket, so the receive loop can't just send the reply itself.
     private int _clipboardResponsePending;
     private string? _clipboardResponseText;
+
+    // A file reply (the bytes of a pulled file, or a one-line ack for a sent one) crosses from the
+    // receive loop to the frame loop exactly like the clipboard reply: the receive loop builds the
+    // whole JSON message and raises the flag, and the frame loop — the only writer — sends it.
+    private int _fileResponsePending;
+    private string? _fileResponseJson;
 
     public RemoteSessionService(IScreenCaptureService capture, IRemoteInputInjector input, IConfigService configService, ILogger<RemoteSessionService> log)
     {
@@ -296,6 +306,12 @@ public sealed class RemoteSessionService : IRemoteSessionService
                         catch (Exception ex) { _log.LogDebug(ex, "remote-session {Id}: clipboard reply failed", sessionId); }
                     }
 
+                    if (Interlocked.Exchange(ref _fileResponsePending, 0) == 1 && _fileResponseJson is { } fileReply)
+                    {
+                        try { await SendAsync(ws, System.Text.Encoding.UTF8.GetBytes(fileReply), isText: true, ct); }
+                        catch (Exception ex) { _log.LogDebug(ex, "remote-session {Id}: file reply failed", sessionId); }
+                    }
+
                     var jpeg = _capture.CaptureFrame();
                     // JPEG encoding is deterministic, so identical bytes mean an identical
                     // screen. Skipping those keeps an idle desktop from saturating the link for
@@ -459,9 +475,11 @@ public sealed class RemoteSessionService : IRemoteSessionService
                 message.AddRange(buffer.AsSpan(0, result.Count));
                 if (!result.EndOfMessage)
                 {
-                    // Input events are tiny, so this only happens if something upstream is
-                    // misbehaving. Cap it rather than letting a peer grow this list forever.
-                    if (message.Count > 64 * 1024) message.Clear();
+                    // Mouse/keyboard events are tiny; the one large message is a sent file (base64),
+                    // so the cap is the file limit plus headroom for the JSON wrapper and (when the
+                    // session is sealed) the cipher frame. Beyond that, something is misbehaving —
+                    // drop it rather than let a peer grow this list without bound.
+                    if (message.Count > MaxReceiveMessageBytes) message.Clear();
                     continue;
                 }
 
@@ -531,6 +549,29 @@ public sealed class RemoteSessionService : IRemoteSessionService
                     // see the comment on _clipboardResponsePending.
                     _clipboardResponseText = _input.GetClipboardText();
                     Interlocked.Exchange(ref _clipboardResponsePending, 1);
+                    continue;
+                }
+                if (evt.Kind == RemoteInputKind.FilePut)
+                {
+                    // Drop the file into the signed-in user's "Orchestrator Transfers" folder and
+                    // report back (saved path, or why not). The receive loop builds the reply; the
+                    // frame loop sends it — same single-writer rule as the clipboard.
+                    var (saved, err) = RemoteFileTransfer.SaveUpload(RemoteFileTransfer.ResolveDownloadRoot(), evt.FileName, evt.FileBytes);
+                    _fileResponseJson = err is null
+                        ? JsonSerializer.Serialize(new { t = "file-status", ok = true, message = "Saved to " + saved })
+                        : JsonSerializer.Serialize(new { t = "file-status", ok = false, message = err });
+                    Interlocked.Exchange(ref _fileResponsePending, 1);
+                    continue;
+                }
+                if (evt.Kind == RemoteInputKind.FileGet)
+                {
+                    // Read the file the operator named by full path (size-capped) and hand the bytes
+                    // back base64-encoded, or a one-line reason it couldn't.
+                    var (fname, bytes, err) = RemoteFileTransfer.ReadForDownload(evt.FileName);
+                    _fileResponseJson = err is null
+                        ? JsonSerializer.Serialize(new { t = "file", name = fname, data = Convert.ToBase64String(bytes!) })
+                        : JsonSerializer.Serialize(new { t = "file-status", ok = false, message = err });
+                    Interlocked.Exchange(ref _fileResponsePending, 1);
                     continue;
                 }
                 _input.Inject(evt);

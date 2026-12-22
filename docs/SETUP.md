@@ -317,6 +317,29 @@ To recover from a bad build that's already out: push a fix and the fleet takes i
 it took the bad one. Machines that rolled back are already on their previous build and will
 accept the fix (only the rejected hash is quarantined, not updating in general).
 
+### Staged rollout (canary ring)
+
+By default every push to `main` goes to the whole fleet at once. To try a build on a few
+machines first, name them as **canary machines**: those get new builds immediately, everyone
+else stays on the current **stable** build until you promote.
+
+Set it from the **Publish agent** workflow in the code repo (Actions → Publish agent → Run
+workflow):
+
+- **`canary_machines`** — a comma-separated list of hostnames or machine ids (e.g.
+  `lab-pc, test-laptop`). Blank leaves the list as it is; `none` clears it (back to whole-fleet).
+  Once set, it sticks: later pushes keep going to just those machines.
+- **`promote`** — tick this and run the workflow to make the build your canaries have been
+  running the stable build for everyone. It does **not** rebuild, so the fleet gets the exact
+  binary the canaries validated.
+
+Under the hood this is two hashes in `agent.json`: `sha256` (stable, what most machines run)
+and `canarySha256` (the build the canary machines run), plus `canaryMachines`. Older agents that
+don't understand the canary fields simply follow `sha256`, so they never land on a canary build.
+A machine that isn't yet on the stable build won't self-update while a canary is in flight (the
+`dist` branch only holds the newest binary) — it catches up as soon as you promote. The kill
+switch (`"enabled": false`) and per-machine `-AutoUpdate $false` still apply to both rings.
+
 ## Public repos
 Omit `-Token`. The service calls the GitHub API anonymously (lower rate limit, 60/hr).
 Heartbeats need a writable token, so with a public/anonymous setup set `ReportState: false`.
