@@ -50,6 +50,17 @@
     #clipboardPanel .row { display: flex; gap: 6px; flex-wrap: wrap; }
     #clipboardPanel .row button { flex: 1; }
     #clipboardStatus { color: #4f9e66; font-size: 12px; min-height: 1.3em; }
+    #filesPanel[hidden] { display: none; }
+    #filesPanel { position: fixed; top: 44px; right: 16px; z-index: 5; width: 320px;
+      background: #010a04; border: 1px solid #0f3d1f; border-radius: 6px; padding: 10px;
+      box-shadow: 0 6px 24px rgba(0,0,0,.5); display: flex; flex-direction: column; gap: 10px; }
+    #filesPanel .lbl { color: #4f9e66; font-size: 12px; }
+    #filesPanel input[type=text] { font: inherit; background: #000; color: #b8ffcc;
+      border: 1px solid #0f3d1f; border-radius: 3px; padding: 6px; width: 100%; box-sizing: border-box; }
+    #filesPanel .row { display: flex; gap: 6px; flex-wrap: wrap; }
+    #filesPanel .row button { flex: 1; }
+    #filesStatus { color: #4f9e66; font-size: 12px; min-height: 1.3em; word-break: break-all; }
+    #filesPanel hr { border: none; border-top: 1px solid #0f3d1f; margin: 2px 0; }
   </style>
 </head>
 <body>
@@ -60,6 +71,7 @@
     <span class="status" id="remaining"></span>
     <button id="renew" hidden title="Extend this session by another grant. Nothing extends on its own, and the machine's banner shows the new end time.">Renew</button>
     <button id="clipboardBtn" title="Send text to the remote PC (pastes into whatever has focus there), or copy its clipboard back to yours">Clipboard</button>
+    <button id="filesBtn" title="Send a file to the remote PC (lands in its &quot;Orchestrator Transfers&quot; folder), or pull a file off it by full path">Files</button>
     <button id="fullscreen" title="Full screen, and capture your keyboard so shortcuts like Ctrl+W, Ctrl+T or Alt+Tab go to the remote machine instead of this browser. Hold Esc to leave.">Full screen</button>
     <button id="inputToggle" title="When on, your mouse and keyboard drive the remote machine and normal browser shortcuts are suppressed">Input: on</button>
     <button id="end">End session</button>
@@ -71,6 +83,15 @@
       <button id="clipboardCopy">Copy from remote</button>
     </div>
     <div id="clipboardStatus"></div>
+  </div>
+  <div id="filesPanel" hidden>
+    <div class="lbl">Send a file to the remote PC (max 10&nbsp;MB). It lands in its &ldquo;Orchestrator Transfers&rdquo; folder on the desktop.</div>
+    <input type="file" id="filesUpload" />
+    <hr />
+    <div class="lbl">Pull a file off the remote PC &mdash; type its full path:</div>
+    <input type="text" id="filesPath" placeholder="C:\Users\...\log.txt" />
+    <div class="row"><button id="filesDownload">Download to my PC</button></div>
+    <div id="filesStatus"></div>
   </div>
   <main>
     <div class="msg" id="waiting">Connecting to the relay…</div>
@@ -224,6 +245,26 @@
               clipboardStatus.textContent = 'The remote PC\'s clipboard has no text right now.';
             }
           }
+
+          // A pulled file's bytes: trigger a normal browser download of them.
+          if (msg.t === 'file' && typeof msg.data === 'string') {
+            try {
+              const bin = atob(msg.data);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              const url = URL.createObjectURL(new Blob([bytes]));
+              const a = document.createElement('a');
+              a.href = url; a.download = msg.name || 'download';
+              document.body.appendChild(a); a.click(); a.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 10000);
+              filesStatus.textContent = 'Downloaded "' + (msg.name || 'file') + '" to your PC.';
+            } catch { filesStatus.textContent = 'Could not decode the file the remote PC sent.'; }
+          }
+
+          // A one-line result for a sent file, or why a transfer failed.
+          if (msg.t === 'file-status') {
+            filesStatus.textContent = (msg.ok ? '' : 'Failed: ') + (msg.message || (msg.ok ? 'done' : 'unknown error'));
+          }
           return;
         }
         if (!(ev.data instanceof ArrayBuffer)) return;
@@ -319,7 +360,7 @@
         if (!inputEnabled) return;
         // Typing into this page's OWN clipboard box must stay on this page, not be forwarded
         // as remote keystrokes too.
-        if (ev.target === clipboardTextarea) return;
+        if (ev.target === clipboardTextarea || ev.target === filesPath) return;
         // Some events carry no physical key at all (IME composition, synthetic dispatches).
         // There's nothing to press on the far end, so don't put them on the wire.
         if (!ev.code) return;
@@ -382,7 +423,7 @@
 
       clipboardBtn.onclick = () => {
         clipboardPanel.hidden = !clipboardPanel.hidden;
-        if (!clipboardPanel.hidden) clipboardTextarea.focus();
+        if (!clipboardPanel.hidden) { document.getElementById('filesPanel').hidden = true; clipboardTextarea.focus(); }
       };
 
       document.getElementById('clipboardSend').onclick = () => {
@@ -397,6 +438,49 @@
         if (!inputEnabled) { clipboardStatus.textContent = 'Turn Input on first.'; return; }
         clipboardStatus.textContent = 'Asking the remote PC for its clipboard…';
         send({ t: 'clipboard-request' });
+      };
+
+      // ---- file transfer: send a file to the remote PC's transfers folder, or pull one off it
+      // by full path. One file per message (base64), capped at 10 MB — the same limit the agent
+      // enforces, checked here too so an oversized pick fails instantly instead of over the wire.
+      const MAX_FILE_BYTES = 10 * 1024 * 1024;
+      const filesBtn = document.getElementById('filesBtn');
+      const filesPanel = document.getElementById('filesPanel');
+      const filesUpload = document.getElementById('filesUpload');
+      const filesPath = document.getElementById('filesPath');
+      const filesStatus = document.getElementById('filesStatus');
+
+      filesBtn.onclick = () => {
+        filesPanel.hidden = !filesPanel.hidden;
+        if (!filesPanel.hidden) { clipboardPanel.hidden = true; }   // one panel at a time
+      };
+
+      filesUpload.onchange = () => {
+        if (!inputEnabled) { filesStatus.textContent = 'Turn Input on first.'; return; }
+        const file = filesUpload.files && filesUpload.files[0];
+        if (!file) return;
+        if (file.size > MAX_FILE_BYTES) { filesStatus.textContent = 'That file is over the 10 MB limit.'; return; }
+        filesStatus.textContent = 'Sending "' + file.name + '"…';
+        const reader = new FileReader();
+        reader.onload = () => {
+          // readAsDataURL gives "data:<type>;base64,XXXX" — keep only the base64 part.
+          const comma = String(reader.result).indexOf(',');
+          const data = comma >= 0 ? String(reader.result).slice(comma + 1) : '';
+          if (!data) { filesStatus.textContent = 'Could not read that file.'; return; }
+          send({ t: 'file-put', name: file.name, data });
+          filesStatus.textContent = 'Sent "' + file.name + '" — waiting for the remote PC to confirm…';
+          filesUpload.value = '';   // allow sending the same file again
+        };
+        reader.onerror = () => { filesStatus.textContent = 'Could not read that file.'; };
+        reader.readAsDataURL(file);
+      };
+
+      document.getElementById('filesDownload').onclick = () => {
+        if (!inputEnabled) { filesStatus.textContent = 'Turn Input on first.'; return; }
+        const path = filesPath.value.trim();
+        if (!path) { filesStatus.textContent = 'Type the file\'s full path on the remote PC.'; return; }
+        filesStatus.textContent = 'Asking the remote PC for that file…';
+        send({ t: 'file-get', name: path });
       };
 
       document.getElementById('end').onclick = () => {

@@ -158,4 +158,45 @@ public sealed class RemoteInputEventTests
         Assert.Equal(0d, evt.X);
         Assert.Equal(0d, evt.Y);
     }
+
+    // ---- file transfer messages ------------------------------------------------------
+
+    [Fact]
+    public void FilePut_DecodesBase64Payload()
+    {
+        var data = Convert.ToBase64String(new byte[] { 1, 2, 3, 4 });
+        Assert.True(RemoteInputEvent.TryParse($$"""{"t":"file-put","name":"a.bin","data":"{{data}}"}""", out var evt));
+        Assert.Equal(RemoteInputKind.FilePut, evt.Kind);
+        Assert.Equal("a.bin", evt.FileName);
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, evt.FileBytes);
+    }
+
+    [Fact]
+    public void FilePut_RejectsBadBase64()
+    {
+        Assert.False(RemoteInputEvent.TryParse("""{"t":"file-put","name":"a.bin","data":"not base64!!"}""", out _));
+    }
+
+    [Theory]
+    [InlineData("""{"t":"file-put","name":"","data":"QQ=="}""")]   // no name
+    [InlineData("""{"t":"file-put","name":"a.bin"}""")]            // no data
+    [InlineData("""{"t":"file-put","name":"a.bin","data":""}""")]  // empty data
+    public void FilePut_RejectsIncomplete(string json)
+    {
+        Assert.False(RemoteInputEvent.TryParse(json, out _));
+    }
+
+    [Fact]
+    public void FileGet_ParsesPath()
+    {
+        Assert.True(RemoteInputEvent.TryParse("""{"t":"file-get","name":"C:\\logs\\x.txt"}""", out var evt));
+        Assert.Equal(RemoteInputKind.FileGet, evt.Kind);
+        Assert.Equal(@"C:\logs\x.txt", evt.FileName);
+    }
+
+    [Fact]
+    public void FileGet_RejectsMissingPath()
+    {
+        Assert.False(RemoteInputEvent.TryParse("""{"t":"file-get","name":""}""", out _));
+    }
 }
