@@ -37,7 +37,9 @@ namespace Orchestrator.Service.Services;
 /// <param name="Started">True when the process was created.</param>
 /// <param name="NobodyLoggedOn">True when there is no screen at all to show anything on (no console session exists yet), so a fallback can't help either.</param>
 /// <param name="Reason">Plain-language reason when it did not start.</param>
-public readonly record struct SessionLaunchResult(bool Started, bool NobodyLoggedOn, string? Reason);
+/// <param name="SessionId">The Windows session id the helper was launched into (null unless it started).</param>
+/// <param name="Pid">The helper's process id (null unless it started), so a stale one can be stopped later.</param>
+public readonly record struct SessionLaunchResult(bool Started, bool NobodyLoggedOn, string? Reason, long? SessionId = null, int? Pid = null);
 
 [SupportedOSPlatform("windows")]
 public static class UserSessionLauncher
@@ -95,7 +97,7 @@ public static class UserSessionLauncher
             log.LogInformation("{Label}: started on {User} desktop (session {Session}, process {Pid}), ends within {Minutes} min",
                 label, userSignedIn ? userName + "'s" : userName, session, pi.dwProcessId, (int)killAfter.TotalMinutes);
             WatchAsync((int)pi.dwProcessId, killAfter, label, log);
-            return new(true, false, null);
+            return new(true, false, null, session, (int)pi.dwProcessId);
         }
         catch (Exception ex)
         {
@@ -113,6 +115,34 @@ public static class UserSessionLauncher
     {
         log.LogWarning("{Label}: could not start it on the user's desktop ({Reason})", label, reason);
         return new(false, false, reason);
+    }
+
+    /// <summary>The Windows console session now on screen, or null if it can't be determined. Used to
+    /// spot a "switch user": when this differs from the session a live helper was launched into, the
+    /// helper is stranded and must be relaunched here. (Reads the raw console session, which is exactly
+    /// what changes on a switch-user; the per-user refinement in FindUserSession isn't needed for the
+    /// comparison.)</summary>
+    public static long? ActiveConsoleSessionId()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var console = WTSGetActiveConsoleSessionId();
+        return console == InvalidSession ? null : console;
+    }
+
+    /// <summary>Best-effort stop of a helper we started earlier (by pid), so its still-open relay
+    /// socket releases the session before a fresh helper dials in. Never throws; a process that is
+    /// already gone is success.</summary>
+    public static void TryKill(int pid, ILogger log)
+    {
+        if (!OperatingSystem.IsWindows() || pid <= 0) return;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            proc.Kill(entireProcessTree: true);
+            log.LogInformation("remote-session: stopped the stranded helper (process {Pid}) before reconnecting", pid);
+        }
+        catch (ArgumentException) { /* already exited — nothing to stop */ }
+        catch (Exception ex) { log.LogDebug(ex, "remote-session: could not stop the stranded helper (process {Pid})", pid); }
     }
 
     /// <summary>Log how the helper ended (its exit code is the answer when it dies on startup) and
