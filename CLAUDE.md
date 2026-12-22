@@ -160,6 +160,19 @@ nonce (`commands.json.remoteSessions`, same pattern as screenshots). Consequence
   (16 MB) to fit a sent file; it is still one file per message (no chunking). This does not widen
   what a session can reach — the operator already drives the mouse/keyboard, so they could open or
   save any file by hand; it just makes the common case one step.
+- **Reconnect after a Windows "switch user" (`RemoteSessionReconnect`).** The helper is pinned to one
+  session at launch (`UserSessionLauncher`), so switching accounts mid-session strands it in a now-
+  background session and the stream blanks. Rather than mark a session nonce "completed" the instant it
+  starts, the agent tracks the live session in `MachineConfig.ActiveRemoteSession` (nonce, the console
+  session id it launched into, the helper pid, and a deadline = first launch + `RemoteSessionAbsoluteMax`).
+  Each sync, `RemoteSessionReconnect.Decide` (pure, unit-tested) compares the stored session id with
+  `UserSessionLauncher.ActiveConsoleSessionId()`: if it moved and we're still inside the window, it
+  returns `Relaunch` — the agent `TryKill`s the stranded helper (so its open relay socket frees the
+  session) and launches a fresh one in the session now on screen. The nonce is recorded as completed only
+  when the session ends, expires, is replaced, or the window passes — so it still can't be revived after a
+  reboot, but can reconnect within the window. This is the SAFE design the owner chose: **no console/relay
+  change**, agent-side only. Known limit: reconnect takes one sync interval, and a renewed session's true
+  deadline isn't reflected in the stored window (it uses the absolute max), which is deliberately generous.
 - Sessions run in renewable **grants** (`RemoteSessionMaxMinutes`, ceiling `MaxSessionGrants`).
   The agent owns the deadline and broadcasts it; the viewer only displays it. Only the frame
   loop writes to the agent's socket — the receive loop mutates state and flags it, because a

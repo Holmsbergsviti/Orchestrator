@@ -404,35 +404,57 @@ public sealed class SyncService : ISyncService   // the actual implementation
                 _scheduledTasks.RunInteractiveScreenshotOnce(shot.Id);
         }
 
-        // A pending live remote-control session request for this machine. Same schedule-into-
-        // the-interactive-session pattern as screenshots, but the process it launches runs for
-        // the whole session instead of a single capture.
-        if (OperatingSystem.IsWindows()
-            && file.RemoteSessions.TryGetValue(machine.MachineId, out var session)
-            && !string.IsNullOrEmpty(session.Id) && !machine.CompletedRemoteSessions.Contains(session.Id))
+        // A live remote-control session for this machine. Unlike the other one-shot actions, this one
+        // isn't just "fire once and mark done": while it's running the agent keeps watching so that if
+        // the person switches Windows user (stranding the helper in a now-background session), the next
+        // sync stops the stale helper and relaunches it in the session now on screen. RemoteSessionReconnect
+        // decides; this block carries out LaunchNew / Relaunch / retire. (All Windows-only.)
+        if (OperatingSystem.IsWindows())
         {
-            machine.CompletedRemoteSessions.Add(session.Id);
-            Trim(machine.CompletedRemoteSessions, 100);
-            _configService.SaveMachineConfig(machine);
-
-            var nowUtc = DateTimeOffset.UtcNow;
-            var expired = DateTimeOffset.TryParse(session.ExpiresUtc, out var expiresUtc) && expiresUtc < nowUtc;
-            // The id is about to land on a scheduled task's command line, and it came from the
-            // repo — so it has to look exactly like what the console generates, or it's dropped.
-            if (!RelayProof.IsWellFormedSessionId(session.Id))
+            file.RemoteSessions.TryGetValue(machine.MachineId, out var session);
+            var reqId = session?.Id;
+            // The id lands on a scheduled task's command line and came from the repo, so it must look
+            // exactly like what the console generates, or it's dropped.
+            var wellFormed = !string.IsNullOrEmpty(reqId) && RelayProof.IsWellFormedSessionId(reqId);
+            if (!string.IsNullOrEmpty(reqId) && !wellFormed)
                 _log.LogWarning("remote-session request with a malformed id ignored");
-            else if (!expired)
+
+            var active = machine.ActiveRemoteSession;
+            var decision = RemoteSessionReconnect.Decide(
+                reqId, wellFormed, session?.ExpiresUtc,
+                active?.Id, active?.LaunchedSessionId ?? -1, active?.DeadlineUtc,
+                reqId is not null && machine.CompletedRemoteSessions.Contains(reqId),
+                UserSessionLauncher.ActiveConsoleSessionId(),
+                DateTimeOffset.UtcNow);
+
+            var changed = false;
+
+            // Retire a finished or superseded session: record it so it can never be revived (even after
+            // a reboot) and stop tracking it.
+            if (decision.RetireId is { } retire)
             {
-                // Signed HERE, by the service, because only SYSTEM can read the key. The session
-                // process just carries the signature to the relay (see RelayIdentity).
+                if (!machine.CompletedRemoteSessions.Contains(retire)) { machine.CompletedRemoteSessions.Add(retire); Trim(machine.CompletedRemoteSessions, 100); }
+                if (active?.Id == retire) { machine.ActiveRemoteSession = null; active = null; }
+                changed = true;
+            }
+
+            if (decision.Action is RemoteSessionAction.LaunchNew or RemoteSessionAction.Relaunch && session is not null)
+            {
+                // On a relaunch, stop the stranded helper first so its still-open relay socket frees the
+                // session — otherwise the fresh helper can't take it over.
+                if (decision.Action == RemoteSessionAction.Relaunch && active is not null)
+                    UserSessionLauncher.TryKill(active.LaunchedPid, _log);
+
+                // Signed HERE, by the service, because only SYSTEM can read the key. The session process
+                // just carries the signature to the relay (see RelayIdentity).
                 var proof = _relayIdentity.Sign(machine.MachineId, session.Id);
                 if (proof is null)
                     _log.LogWarning("remote-session '{Id}': no relay signing key on this machine; the console will refuse the session", session.Id);
-                // Where to dial. A signing build takes it from the operator's signed, throwaway
-                // relay hint (so the console can run from anywhere and its address never has to be
-                // installed here). A build that doesn't verify signatures must NOT: with a copied
-                // token anyone could write that file and point this PC's screen at their server,
-                // so it keeps using Orchestrator:RelayUrl.
+                // Where to dial. A signing build takes it from the operator's signed, throwaway relay
+                // hint (so the console can run from anywhere and its address never has to be installed
+                // here). A build that doesn't verify signatures must NOT: with a copied token anyone
+                // could write that file and point this PC's screen at their server, so it keeps using
+                // Orchestrator:RelayUrl.
                 string? relayUrl = null, relayThumbprint = null, relayKey = null;
                 if (_verifier.Enforced)
                 {
@@ -441,19 +463,29 @@ public sealed class SyncService : ISyncService   // the actual implementation
                     if (hint is { } h) { relayUrl = h.Url; relayThumbprint = h.Thumbprint; relayKey = RelayHint.PickKey(hintFile, machine.MachineId, session.Id); }
                     else _log.LogInformation("remote-session '{Id}': no relay hint for this session; using the configured address, if any", session.Id);
                 }
-                // Size the task's kill-switch for a fully renewed session, not a single grant —
-                // otherwise Task Scheduler would terminate a session the operator legitimately extended.
-                _scheduledTasks.RunInteractiveRemoteSessionOnce(session.Id, proof, _config.RemoteSessionAbsoluteMax, relayUrl, relayThumbprint, relayKey);
+                // Size the task's kill-switch for a fully renewed session, not a single grant — otherwise
+                // Task Scheduler would terminate a session the operator legitimately extended.
+                var result = _scheduledTasks.RunInteractiveRemoteSessionOnce(session.Id, proof, _config.RemoteSessionAbsoluteMax, relayUrl, relayThumbprint, relayKey);
+                if (result.Started)
+                {
+                    // Keep the original relaunch window on a reconnect; start a fresh one for a new session.
+                    var deadline = decision.Action == RemoteSessionAction.Relaunch && !string.IsNullOrEmpty(active?.DeadlineUtc)
+                        ? active!.DeadlineUtc
+                        : DateTimeOffset.UtcNow.Add(_config.RemoteSessionAbsoluteMax).ToString("O");
+                    machine.ActiveRemoteSession = new ActiveRemoteSession
+                    {
+                        Id = session.Id,
+                        LaunchedSessionId = result.SessionId ?? -1,
+                        LaunchedPid = result.Pid ?? 0,
+                        DeadlineUtc = deadline
+                    };
+                    if (decision.Action == RemoteSessionAction.Relaunch)
+                        _log.LogInformation("remote-session '{Id}': reconnected into console session {Session} after a user switch", session.Id, result.SessionId);
+                    changed = true;
+                }
             }
-            else
-                // Print BOTH clocks. The usual cause isn't a slow sync, it's this machine's clock
-                // disagreeing with the console's about what time it is in UTC — which is invisible
-                // unless the two numbers sit side by side.
-                _log.LogWarning(
-                    "remote-session '{Id}' request expired before this sync; skipping. Deadline was {Deadline:u}, " +
-                    "this machine thinks UTC is now {NowUtc:u} ({Behind} past the deadline). If that gap looks like " +
-                    "whole hours, this machine's clock or time zone is wrong, not the request.",
-                    session.Id, expiresUtc, nowUtc, nowUtc - expiresUtc);
+
+            if (changed) _configService.SaveMachineConfig(machine);
         }
 
         // Wake-on-LAN requests are sent by the designated always-on waker (targets are powered off).

@@ -163,4 +163,35 @@ public sealed class MachineConfig
     /// <summary>Ids of remote-control session requests already scheduled here, so a request only starts once.</summary>
     [JsonPropertyName("completedRemoteSessions")]             // maps JSON "completedRemoteSessions"
     public List<string> CompletedRemoteSessions { get; set; } = new();  // remembers which session nonces already ran here
+
+    /// <summary>The remote-control session this machine is currently hosting, if any. Tracked (rather
+    /// than just marked "completed" the instant it starts) so that if the person at the PC switches
+    /// Windows user mid-session — which strands the helper in the now-background session and blanks the
+    /// stream — the next sync can notice the console session changed and relaunch the helper into the
+    /// new one. Null when no session is live. See <see cref="Services.RemoteSessionReconnect"/>.</summary>
+    [JsonPropertyName("activeRemoteSession")]                 // maps JSON "activeRemoteSession"
+    public ActiveRemoteSession? ActiveRemoteSession { get; set; }
+}
+
+/// <summary>What the agent remembers about the live remote-control session it launched, so it can tell
+/// a still-running session from one that needs relaunching into a different Windows session.</summary>
+public sealed class ActiveRemoteSession
+{
+    [JsonPropertyName("id")]                                  // the session nonce from commands.json
+    public string Id { get; set; } = string.Empty;
+
+    /// <summary>The Windows console session id the helper was last launched into. When the live console
+    /// session differs from this, the user switched accounts and the helper must be relaunched.</summary>
+    [JsonPropertyName("launchedSessionId")]
+    public long LaunchedSessionId { get; set; } = -1;
+
+    /// <summary>The helper process id, so a stale one can be stopped before relaunching (otherwise its
+    /// still-open relay socket holds the session and the fresh helper can't take over).</summary>
+    [JsonPropertyName("launchedPid")]
+    public int LaunchedPid { get; set; }
+
+    /// <summary>When the agent stops relaunching this session (first launch + the absolute session max).
+    /// After it, the session is retired and its id recorded as completed, so a reboot can't revive it.</summary>
+    [JsonPropertyName("deadlineUtc")]
+    public string DeadlineUtc { get; set; } = string.Empty;
 }

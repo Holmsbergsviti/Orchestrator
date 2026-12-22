@@ -35,7 +35,8 @@ public interface IScheduledTaskService   // the contract for scheduled-task hand
     /// <paramref name="maxDuration"/> (plus a buffer) before it's force-ended.</summary>
     /// <param name="relayUrl">Where to dial, when the signed relay hint named it; null = use the configured address.</param>
     /// <param name="relayThumbprint">The certificate to pin for that address (empty = normal validation).</param>
-    void RunInteractiveRemoteSessionOnce(string sessionId, string? proof, TimeSpan maxDuration, string? relayUrl = null, string? relayThumbprint = null, string? relayKey = null);
+    /// <returns>Where/what was launched (session id + pid), so the caller can track it for reconnect.</returns>
+    SessionLaunchResult RunInteractiveRemoteSessionOnce(string sessionId, string? proof, TimeSpan maxDuration, string? relayUrl = null, string? relayThumbprint = null, string? relayKey = null);
 
     /// <summary>Run a command ONCE as SYSTEM after <paramref name="delay"/>. Used for work that
     /// can't happen inside the service — notably replacing the service's own binary.</summary>
@@ -137,7 +138,7 @@ public sealed class ScheduledTaskService : IScheduledTaskService
         StartOnConsole(exe, $"capture-screenshot {requestId}", TimeSpan.FromMinutes(5), $"screenshot '{requestId}'");
     }
 
-    public void RunInteractiveRemoteSessionOnce(string sessionId, string? proof, TimeSpan maxDuration, string? relayUrl = null, string? relayThumbprint = null, string? relayKey = null)
+    public SessionLaunchResult RunInteractiveRemoteSessionOnce(string sessionId, string? proof, TimeSpan maxDuration, string? relayUrl = null, string? relayThumbprint = null, string? relayKey = null)
     {
         var exe = Environment.ProcessPath
             ?? throw new InvalidOperationException("Cannot determine the orchestrator exe path.");
@@ -161,16 +162,17 @@ public sealed class ScheduledTaskService : IScheduledTaskService
         }
 
         // (The arguments are never logged: they carry the proof and, for tunnel sessions, the encryption key.)
-        StartOnConsole(exe, args, maxDuration + TimeSpan.FromMinutes(15), $"remote-session '{sessionId}'");
+        return StartOnConsole(exe, args, maxDuration + TimeSpan.FromMinutes(15), $"remote-session '{sessionId}'");
     }
 
     /// <summary>Start the helper from this service on the screen that is showing (the signed-in user's desktop, or the
     /// login screen), see <see cref="UserSessionLauncher"/>. A failure is logged; the next request simply tries again.</summary>
-    private void StartOnConsole(string exe, string arguments, TimeSpan killAfter, string label)
+    private SessionLaunchResult StartOnConsole(string exe, string arguments, TimeSpan killAfter, string label)
     {
         var result = UserSessionLauncher.TryLaunch(exe, arguments, killAfter, label, _log);
         if (!result.Started && result.NobodyLoggedOn)
             _log.LogWarning("{Label}: the PC has no console session to show a screen on yet, skipping", label);
+        return result;
     }
 
     public void RunSystemOnce(string taskName, string command, string arguments, TimeSpan delay)
