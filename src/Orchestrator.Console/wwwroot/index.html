@@ -311,11 +311,22 @@
 
     <div class="card" data-tab="machines">
       <h2>Machines <button type="button" id="wakeAll" style="margin-left:10px; font-size:12px; padding:4px 10px">Wake all</button></h2>
+      <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 10px">
+        <input class="search" id="machineFilter" placeholder="Filter by tag, label or hostname…" style="max-width:280px" />
+        <div id="bulkBar" class="muted" style="display:flex; gap:8px; align-items:center; font-size:12px">
+          <span id="bulkCount">No machines selected</span>
+          <button type="button" id="bulkShutdown" disabled title="Shut down every selected machine on its next sync">Shut down selected</button>
+          <button type="button" id="bulkRestart" disabled title="Restart every selected machine on its next sync">Restart selected</button>
+          <button type="button" id="bulkScreenshot" disabled title="Capture every selected machine's screen on its next sync">Screenshot selected</button>
+          <button type="button" id="bulkClear" disabled title="Clear the selection">Clear</button>
+        </div>
+      </div>
       <div class="scroll">
         <table id="machines">
           <thead>
             <tr>
-              <th>Status</th><th>Label</th><th>Hostname</th><th>OS</th>
+              <th><input type="checkbox" id="selectAll" title="Select all shown machines" /></th>
+              <th>Status</th><th>Label</th><th>Tags</th><th>Hostname</th><th>OS</th>
               <th>Agent</th><th>Last seen</th><th>Running</th><th>Last sync</th><th>Power</th>
             </tr>
           </thead>
@@ -422,6 +433,8 @@
     let view = 'program';        // 'program' | 'machine' — persists across reloads
     let filter = '';             // search text
     const expanded = new Set();  // which rows are open (keys: 'p:<id>' / 'm:<id>')
+    const selectedMachines = new Set();  // machine ids ticked for a bulk action (cleared on reload)
+    let machineFilter = '';      // free text: matches label, hostname, or a tag
 
     const $ = (s, r = document) => r.querySelector(s);
 
@@ -596,6 +609,9 @@
         state.sel[p.id] = { all: p.allMachines, ids: checked };
       }
       state.labelEdits = {};
+      state.tagEdits = {};   // machine id -> comma-separated tag string being edited
+      // A reload refreshes the machine list, so drop any ticks for machines that are gone.
+      for (const id of [...selectedMachines]) if (!state.machines.some(m => m.machineId === id)) selectedMachines.delete(id);
 
       render();
       loadActivity();
@@ -665,10 +681,22 @@
     $('#avDlg').addEventListener('click', e => { if (e.target.id === 'avDlg') closeAv(); });
     document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#avDlg').hidden) closeAv(); });
 
+    // A machine matches the filter when the text is found in its label, hostname, or any tag.
+    function machineMatchesFilter(m) {
+      const q = machineFilter.trim().toLowerCase();
+      if (!q) return true;
+      const hay = [m.label || '', m.hostname || '', ...(m.tags || [])].join(' ').toLowerCase();
+      return hay.includes(q);
+    }
+
     function renderMachines() {
       const tb = $('#machines tbody'); tb.innerHTML = '';
+      const shown = state.machines.filter(machineMatchesFilter);
       $('#noMachines').hidden = state.machines.length > 0;
-      for (const m of state.machines) {
+      for (const m of shown) {
+        const selCb = el('input', { type: 'checkbox', checked: selectedMachines.has(m.machineId),
+          title: 'Select for a bulk action',
+          onchange: e => { e.target.checked ? selectedMachines.add(m.machineId) : selectedMachines.delete(m.machineId); refreshBulkBar(); } });
         const status = el('td', {}, [
           el('span', { className: 'dot ' + (m.online ? 'on' : 'off') }),
           m.online ? 'online' : 'offline'
@@ -676,6 +704,13 @@
         const labelInput = el('input', {
           className: 'label', value: m.label || '', placeholder: m.hostname,
           oninput: e => { state.labelEdits[m.machineId] = e.target.value; markDirty(); }
+        });
+        // Tags: a comma-separated text field. Edits ride the normal Save (fleet.json), like labels.
+        const tagsInput = el('input', {
+          className: 'label', style: 'width:180px',
+          value: (m.tags || []).join(', '), placeholder: 'e.g. office, canary',
+          title: 'Comma-separated tags for grouping/filtering. Saved with the Save button.',
+          oninput: e => { state.tagEdits[m.machineId] = e.target.value; markDirty(); }
         });
         const sync = m.lastSyncSuccess
           ? el('span', { className: 'pill ok', textContent: 'ok' })
@@ -723,8 +758,10 @@
           title: 'Remove this machine from the list, and optionally uninstall the agent from it', onclick: () => openRemove(m) }));
         power.append(grid);
         tb.append(el('tr', {}, [
+          el('td', {}, selCb),
           status,
           el('td', {}, labelInput),
+          el('td', {}, tagsInput),
           el('td', {}, el('code', { textContent: m.hostname })),
           el('td', { className: 'muted', textContent: m.os || '—' }),
           el('td', { className: 'muted' }, [agentBuildCell(m)]),
@@ -734,6 +771,37 @@
           power
         ]));
       }
+      // "select all" reflects the shown rows; it ticks every visible machine.
+      const sa = $('#selectAll');
+      if (sa) sa.checked = shown.length > 0 && shown.every(m => selectedMachines.has(m.machineId));
+      refreshBulkBar();
+    }
+
+    // Enable/disable the bulk buttons and show how many machines are picked.
+    function refreshBulkBar() {
+      const n = selectedMachines.size;
+      $('#bulkCount').textContent = n === 0 ? 'No machines selected' : `${n} machine(s) selected`;
+      for (const id of ['bulkShutdown', 'bulkRestart', 'bulkScreenshot', 'bulkClear']) $('#' + id).disabled = n === 0;
+    }
+
+    // Send one admin command to every selected machine in a single signed commit.
+    async function sendBulkCommand(action) {
+      const ids = [...selectedMachines];
+      if (ids.length === 0) return;
+      const verb = { shutdown: 'Shut down', restart: 'Restart', screenshot: 'Screenshot' }[action];
+      const extra = action === 'screenshot'
+        ? 'Each is captured on that machine\'s next sync.'
+        : 'Each runs on that machine\'s next sync. This can\'t be recalled once a machine picks it up.';
+      if (!await askConfirm(`${verb} ${ids.length} selected machine(s)?\n\n${extra}`, action !== 'screenshot')) return;
+      try {
+        const r = await fetch('/api/bulk-command', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ machineIds: ids, action })
+        });
+        const res = await r.json().catch(() => ({ message: r.statusText }));
+        if (r.ok && res.ok) { toast(res.message || `${verb} sent to ${ids.length} machine(s)`); selectedMachines.clear(); renderMachines(); loadActivity(); }
+        else toast('Bulk action failed: ' + (res.message || res.detail || 'unknown error'), true);
+      } catch (e) { toast('Bulk action failed: ' + e.message, true); }
     }
 
     // ---- targeting: two pivot views, sharing the same state.sel model ----------------
@@ -904,12 +972,20 @@
           id: p.id, all: state.sel[p.id].all, machineIds: [...state.sel[p.id].ids],
           settings: state.settings[p.id]
         })),
-        labels: {}
+        labels: {},
+        tags: {}
       };
       // start from existing labels, apply edits
       for (const m of state.machines) if (m.label) body.labels[m.machineId] = m.label;
       for (const [id, v] of Object.entries(state.labelEdits)) {
         if (v && v.trim()) body.labels[id] = v.trim(); else delete body.labels[id];
+      }
+      // tags: start from what each machine reports, then apply edits (comma-separated -> list).
+      const parseTags = s => s.split(',').map(t => t.trim()).filter(Boolean);
+      for (const m of state.machines) if ((m.tags || []).length) body.tags[m.machineId] = [...m.tags];
+      for (const [id, v] of Object.entries(state.tagEdits)) {
+        const list = parseTags(v);
+        if (list.length) body.tags[id] = list; else delete body.tags[id];
       }
 
       $('#save').disabled = true;
@@ -1142,6 +1218,19 @@
     // View switch + filter
     document.querySelectorAll('#viewSeg button').forEach(b => b.onclick = () => { view = b.dataset.view; renderTargeting(); });
     $('#search').oninput = e => { filter = e.target.value; renderTargeting(); };
+
+    // Machines tab: filter box, select-all, and the bulk action bar.
+    $('#machineFilter').oninput = e => { machineFilter = e.target.value; if (state) renderMachines(); };
+    $('#selectAll').onchange = e => {
+      const shown = (state?.machines || []).filter(machineMatchesFilter);
+      if (e.target.checked) shown.forEach(m => selectedMachines.add(m.machineId));
+      else shown.forEach(m => selectedMachines.delete(m.machineId));
+      renderMachines();
+    };
+    $('#bulkShutdown').onclick = () => sendBulkCommand('shutdown');
+    $('#bulkRestart').onclick = () => sendBulkCommand('restart');
+    $('#bulkScreenshot').onclick = () => sendBulkCommand('screenshot');
+    $('#bulkClear').onclick = () => { selectedMachines.clear(); renderMachines(); };
 
     // ---- Update: the "new version" flag ------------------------------------------------
     // Asks GitHub (in the background, so it never slows the page down) whether the console's own

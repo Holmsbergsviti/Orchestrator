@@ -70,7 +70,15 @@ The page has four tabs under the header: **Machines**, **Activity**, **Targeting
 The tab you were on is remembered across reloads, and a link such as `http://localhost:5080/#activity` opens it directly.
 - **Machines** — every machine that has reported, with an online/offline dot, OS, agent
   version, last-seen, how many programs it's running, and last sync status. Type a **label**
-  to give a machine a friendly name (stored in `fleet.json`).
+  to give a machine a friendly name, and **tags** (comma-separated, e.g. `office, canary`) to
+  group machines — both stored in `fleet.json` and saved with the **Save** button.
+  - **Filter** — the box above the table narrows the list to machines whose label, hostname or
+    any tag contains what you type, so a tag like `office` acts as a group.
+  - **Bulk actions** — tick the checkbox on one or more rows (or the header box to pick every
+    machine currently shown) and use **Shut down / Restart / Screenshot selected**. All the
+    picked machines are written in a single signed commit and act on their own next sync; it
+    shows as one entry in the Activity log. (Combine with the filter to, say, screenshot only
+    the `canary` machines.)
   When a PC reports any antivirus or its Windows Firewall state, an **AV (N)** (or **Security**, if
   there's no antivirus to count) button appears next to its other actions; it opens a read-only
   dialog with both — antivirus other than Windows' own Defender is highlighted, handy on
