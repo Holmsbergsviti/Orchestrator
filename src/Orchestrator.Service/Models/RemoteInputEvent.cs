@@ -34,7 +34,9 @@ public enum RemoteInputKind
     End,              // the operator asked to end the session
     Renew,            // the operator asked for another grant of session time
     PasteText,        // the operator sent text to type into whatever has focus on the remote machine
-    ClipboardRequest  // the operator asked for the remote machine's clipboard text
+    ClipboardRequest, // the operator asked for the remote machine's clipboard text
+    FilePut,          // the operator sent a file to drop into the remote machine's transfers folder
+    FileGet           // the operator asked to pull a file (by full path) off the remote machine
 }
 
 public sealed class RemoteInputEvent
@@ -59,6 +61,14 @@ public sealed class RemoteInputEvent
     /// arbitrary pasted content, not a fixed vocabulary of key names, so it isn't character-filtered,
     /// only length-capped.</summary>
     public string Text { get; init; } = "";
+
+    /// <summary>For <see cref="RemoteInputKind.FilePut"/>, the operator's file name (sanitized later,
+    /// in RemoteFileTransfer); for <see cref="RemoteInputKind.FileGet"/>, the full path to pull.</summary>
+    public string FileName { get; init; } = "";
+
+    /// <summary>For <see cref="RemoteInputKind.FilePut"/>, the file's bytes, already base64-decoded
+    /// and size-checked during parsing. Empty for every other kind.</summary>
+    public byte[] FileBytes { get; init; } = Array.Empty<byte>();
 
     /// <summary>Parse one wire message. Returns false for anything malformed or unrecognized —
     /// callers drop it silently rather than acting on a half-understood event.</summary>
@@ -86,9 +96,16 @@ public sealed class RemoteInputEvent
                 "renew" => RemoteInputKind.Renew,
                 "paste" => RemoteInputKind.PasteText,
                 "clipboard-request" => RemoteInputKind.ClipboardRequest,
+                "file-put" => RemoteInputKind.FilePut,
+                "file-get" => RemoteInputKind.FileGet,
                 _ => RemoteInputKind.Unknown
             };
             if (kind == RemoteInputKind.Unknown) return false;
+
+            // File messages carry their own fields (and a base64 blob for a put); handled apart
+            // from the mouse/keyboard shape so a bad blob is rejected, not clamped to zero.
+            if (kind is RemoteInputKind.FilePut or RemoteInputKind.FileGet)
+                return TryParseFile(doc.RootElement, kind, out evt);
 
             evt = new RemoteInputEvent
             {
@@ -114,6 +131,38 @@ public sealed class RemoteInputEvent
         {
             return false;   // not JSON at all
         }
+    }
+
+    private const int MaxFileNameLength = 400;   // generous for a full path; real names are far shorter
+    // Base64 inflates by ~4/3, so the encoded string for a 10 MB file is ~13.4 MB. Cap the string a
+    // little above that so an oversized blob is rejected cheaply, before we try to decode it.
+    private const int MaxFileDataChars = 14 * 1024 * 1024;
+
+    /// <summary>Parse a file-put / file-get message. A put must carry a non-empty name and a valid,
+    /// in-range base64 blob; a get must carry a non-empty path. Anything else is rejected, like the
+    /// rest of the parser — nothing half-understood reaches the disk.</summary>
+    private static bool TryParseFile(JsonElement root, RemoteInputKind kind, out RemoteInputEvent evt)
+    {
+        evt = new RemoteInputEvent();
+        var name = root.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() ?? "" : "";
+        if (name.Length is 0 or > MaxFileNameLength) return false;
+
+        if (kind == RemoteInputKind.FileGet)
+        {
+            evt = new RemoteInputEvent { Kind = kind, FileName = name };
+            return true;
+        }
+
+        // FilePut: decode the base64 payload, bounded first by string length then by byte count.
+        var data = root.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() ?? "" : "";
+        if (data.Length is 0 or > MaxFileDataChars) return false;
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(data); }
+        catch (FormatException) { return false; }   // not valid base64
+        if (bytes.Length == 0) return false;
+
+        evt = new RemoteInputEvent { Kind = kind, FileName = name, FileBytes = bytes };
+        return true;
     }
 
     private static double Clamp01(double v) => double.IsFinite(v) ? Math.Clamp(v, 0d, 1d) : 0d;

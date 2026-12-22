@@ -123,6 +123,11 @@ The tab you were on is remembered across reloads, and a link such as `http://loc
     appears. That's expected after a **reinstall** (or if its `cache` folder was wiped) — press
     it. If you didn't reinstall that machine, don't: a changed key is also exactly what another
     machine posing as it looks like.
+  - **Clipboard** and **Files** panels (buttons in the viewer header) cover what a screen share
+    can't. Clipboard sends text to paste on the remote PC, or copies the remote clipboard back.
+    Files **sends** a file (up to 10 MB) to the remote PC — it lands in an `Orchestrator Transfers`
+    folder on that user's desktop — or **pulls** a file back by typing its full path, which then
+    downloads to your own PC. Both need Input **on** (same gate as the clipboard).
   - A machine whose agent predates signing says so and can't take sessions until it updates.
   - By default **nothing is drawn on the target PC** during a session (`ShowSessionBanner: false` in
     its appsettings; failures go to the agent log instead). Set it to `true` for a PC that other people

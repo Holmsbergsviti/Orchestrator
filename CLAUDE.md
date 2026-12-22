@@ -145,6 +145,21 @@ nonce (`commands.json.remoteSessions`, same pattern as screenshots). Consequence
   JSON message. That reply can only go out through the frame loop (the single socket writer), so
   the receive loop hands it over the same flag-plus-field pattern as the deadline broadcast
   (`_clipboardResponsePending`/`_clipboardResponseText`) rather than writing to the socket itself.
+- **File transfer** rides the same socket and the same patterns as the clipboard. `file-put`
+  carries `name` + base64 `data`; the agent writes it under a sanitized bare name into the
+  signed-in user's `Orchestrator Transfers` desktop folder (`RemoteFileTransfer.SaveUpload` /
+  `ResolveDownloadRoot`). `file-get` carries a full `path`; the agent reads it
+  (`ReadForDownload`) and the bytes come back as `{"t":"file","name","data"(base64)}`, which the
+  viewer turns into a browser download. Either way a one-line `{"t":"file-status",...}` reports the
+  result. Replies go out through the frame loop only, via `_fileResponsePending`/`_fileResponseJson`
+  (same single-writer rule as the clipboard). All the boundary rules (strip any path/`..`/drive/
+  reserved chars, write provably inside the root, never overwrite, 10 MB cap each way) live in the
+  pure, cross-platform `RemoteFileTransfer`, and the wire parsing/base64-decode in
+  `RemoteInputEvent` (`FilePut`/`FileGet`) — both unit-tested off Windows. The one protocol
+  consequence: the receive loop's reassembly cap rises from 64 KB to `MaxReceiveMessageBytes`
+  (16 MB) to fit a sent file; it is still one file per message (no chunking). This does not widen
+  what a session can reach — the operator already drives the mouse/keyboard, so they could open or
+  save any file by hand; it just makes the common case one step.
 - Sessions run in renewable **grants** (`RemoteSessionMaxMinutes`, ceiling `MaxSessionGrants`).
   The agent owns the deadline and broadcasts it; the viewer only displays it. Only the frame
   loop writes to the agent's socket — the receive loop mutates state and flags it, because a
